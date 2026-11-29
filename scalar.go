@@ -328,7 +328,14 @@ func (q *ScalarQuery[T]) SetDB(db *sql.DB) *ScalarQuery[T] {
 }
 
 // WithTx uses a transaction for the query.
+// A nil transaction or wrapper without a sql.Tx records a builder error.
 func (q *ScalarQuery[T]) WithTx(tx *Tx) *ScalarQuery[T] {
+	if err := validateTxBinding(tx); err != nil {
+		if q.buildErr == nil {
+			q.buildErr = err
+		}
+		return q
+	}
 	q.tx = tx.Tx
 	return q
 }
@@ -338,26 +345,21 @@ func (q *ScalarQuery[T]) Get(ctx context.Context) ([]T, error) {
 	if q.buildErr != nil {
 		return nil, q.buildErr
 	}
-	m := &Model[T]{db: q.db, tx: q.tx}
-	if err := m.validateDatabase(false); err != nil {
+	handle, err := checkedReadQueryer(q.queryer())
+	if err != nil {
 		return nil, err
 	}
 
 	query := q.buildQuery()
 	args := q.queryArgs()
 
-	rows, err := q.queryer().QueryContext(ctx, rebind(query), args...)
+	rows, err := handle.QueryContext(ctx, rebind(query), args...)
 	if err != nil {
 		return nil, WrapQueryError("SELECT", query, args, err)
 	}
 	defer rows.Close()
 
-	// Pre-allocate results slice based on limit or default capacity
-	initialCap := q.limit
-	if initialCap <= 0 {
-		initialCap = 64
-	}
-	results := make([]T, 0, initialCap)
+	results := make([]T, 0, initialResultCapacity(q.limit))
 
 	for rows.Next() {
 		var val T
@@ -399,8 +401,8 @@ func (q *ScalarQuery[T]) Count(ctx context.Context) (int64, error) {
 	if q.buildErr != nil {
 		return 0, q.buildErr
 	}
-	m := &Model[T]{db: q.db, tx: q.tx}
-	if err := m.validateDatabase(false); err != nil {
+	handle, err := checkedReadQueryer(q.queryer())
+	if err != nil {
 		return 0, err
 	}
 
@@ -429,7 +431,7 @@ func (q *ScalarQuery[T]) Count(ctx context.Context) (int64, error) {
 	args := clone.queryArgs()
 
 	var count int64
-	err := clone.queryer().QueryRowContext(ctx, rebind(query), args...).Scan(&count)
+	err = handle.QueryRowContext(ctx, rebind(query), args...).Scan(&count)
 	if err != nil {
 		return 0, WrapQueryError("COUNT", query, args, err)
 	}
@@ -475,6 +477,8 @@ func (q *ScalarQuery[T]) buildQuery() string {
 	if q.limit > 0 {
 		sb.WriteString(" LIMIT ")
 		sb.WriteString(strconv.Itoa(q.limit))
+	} else if q.offset > 0 && q.effectiveDialect() == DialectSQLite {
+		sb.WriteString(" LIMIT -1")
 	}
 
 	if q.offset > 0 {
@@ -540,10 +544,7 @@ func (q *ScalarQuery[T]) Clone() *ScalarQuery[T] {
 }
 
 // queryer returns the database connection to use.
-func (q *ScalarQuery[T]) queryer() interface {
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-} {
+func (q *ScalarQuery[T]) queryer() queryExecutor {
 	if q.tx != nil {
 		return q.tx
 	}

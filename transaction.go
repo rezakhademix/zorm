@@ -115,34 +115,28 @@ func transaction(ctx context.Context, db *sql.DB, fn func(tx *Tx) error) (err er
 
 	zTx := &Tx{Tx: tx, ctx: ctx, state: &transactionState{originals: make(map[uintptr]func(bool))}}
 
+	callbackReturned := false
 	defer func() {
-		if p := recover(); p != nil {
-			// Attempt rollback on panic, but still re-panic with original value
-			// Rollback error is discarded as we must re-panic
-			rbErr := tx.Rollback()
-			zTx.state.finish(false, rbErr == nil)
-			panic(p)
-		} else if err != nil {
-			// Wrap rollback error with original error if rollback fails.
-			// Both the original error and ErrRollbackFailed stay identifiable
-			// through errors.Is.
-			rbErr := tx.Rollback()
-			zTx.state.finish(false, rbErr == nil)
-			if rbErr != nil {
-				err = fmt.Errorf("%w (%w: %v)", err, ErrRollbackFailed, rbErr)
-			}
-		} else {
+		if callbackReturned && err == nil {
 			err = tx.Commit()
 			zTx.state.finish(err == nil, false)
+			return
+		}
+		rbErr := tx.Rollback()
+		zTx.state.finish(false, rbErr == nil)
+		if err != nil && rbErr != nil {
+			err = fmt.Errorf("%w (%w: %v)", err, ErrRollbackFailed, rbErr)
 		}
 	}()
 
 	err = fn(zTx)
+	callbackReturned = true
 	return err
 }
 
 // WithTx returns a clone of the model with the transaction set.
 // This ensures the original model is not mutated, allowing safe reuse.
+// A nil transaction or wrapper without a sql.Tx records a builder error.
 //
 // Example:
 //
@@ -155,8 +149,21 @@ func transaction(ctx context.Context, db *sql.DB, fn func(tx *Tx) error) (err er
 //	// base can still be used outside the transaction
 func (m *Model[T]) WithTx(tx *Tx) *Model[T] {
 	clone := m.Clone()
+	if err := validateTxBinding(tx); err != nil {
+		if clone.buildErr == nil {
+			clone.buildErr = err
+		}
+		return clone
+	}
 	clone.tx = tx.Tx
 	clone.txState = tx.state
 	clone.ctx = tx.ctx
 	return clone
+}
+
+func validateTxBinding(tx *Tx) error {
+	if tx == nil || tx.Tx == nil {
+		return fmt.Errorf("zorm: %w: WithTx requires an active transaction handle", ErrInvalidModel)
+	}
+	return nil
 }
