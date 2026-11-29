@@ -3,6 +3,7 @@ package zorm
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"reflect"
 	"sort"
@@ -2420,15 +2421,34 @@ func (m *Model[T]) Detach(ctx context.Context, entity *T, relation string, ids [
 // Those three statements run in a single transaction so a failing attach cannot
 // leave the association half-synced, and so the diff cannot be invalidated by a
 // concurrent writer between the read and the writes. When the model is already
-// bound to a transaction, that transaction is used instead of opening a new one.
-func (m *Model[T]) Sync(ctx context.Context, entity *T, relation string, ids []any, pivotData map[any]map[string]any) error {
-	if m.tx != nil {
-		return m.syncPivot(ctx, entity, relation, ids, pivotData)
+// bound to a transaction, a savepoint protects the caller's work.
+func (m *Model[T]) Sync(ctx context.Context, entity *T, relation string, ids []any, pivotData map[any]map[string]any) (err error) {
+	if m.tx == nil {
+		return m.Transaction(ctx, func(tx *Tx) error {
+			return m.WithTx(tx).syncPivot(ctx, entity, relation, ids, pivotData)
+		})
 	}
 
-	return m.Transaction(ctx, func(tx *Tx) error {
-		return m.WithTx(tx).syncPivot(ctx, entity, relation, ids, pivotData)
-	})
+	const savepoint = "zorm_pivot_sync"
+	if _, err := m.tx.ExecContext(ctx, "SAVEPOINT "+savepoint); err != nil {
+		return err
+	}
+	completed := false
+	defer func() {
+		cleanupCtx := context.WithoutCancel(ctx)
+		if !completed || err != nil {
+			if _, rbErr := m.tx.ExecContext(cleanupCtx, "ROLLBACK TO SAVEPOINT "+savepoint); rbErr != nil {
+				err = errors.Join(err, fmt.Errorf("%w: %w", ErrRollbackFailed, rbErr))
+				return
+			}
+		}
+		if _, releaseErr := m.tx.ExecContext(cleanupCtx, "RELEASE SAVEPOINT "+savepoint); releaseErr != nil {
+			err = errors.Join(err, releaseErr)
+		}
+	}()
+	err = m.syncPivot(ctx, entity, relation, ids, pivotData)
+	completed = true
+	return err
 }
 
 // syncPivot performs the read-diff-write of Sync on the receiver's connection.

@@ -46,10 +46,16 @@ func setupSyncDB(t *testing.T) *sql.DB {
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { db.Close() })
 
-	_, err = db.Exec(`
-		CREATE TABLE sync_users (id INTEGER PRIMARY KEY, name TEXT);
-		CREATE TABLE sync_roles (id INTEGER PRIMARY KEY, name TEXT);
-		CREATE TABLE sync_role_user (
+	initSyncDB(t, db)
+	return db
+}
+
+func initSyncDB(t *testing.T, db *sql.DB) {
+	t.Helper()
+	_, err := db.Exec(`
+		CREATE TEMP TABLE sync_users (id INTEGER PRIMARY KEY, name TEXT);
+		CREATE TEMP TABLE sync_roles (id INTEGER PRIMARY KEY, name TEXT);
+		CREATE TEMP TABLE sync_role_user (
 			user_id INTEGER,
 			role_id INTEGER CHECK (role_id < 100)
 		);
@@ -61,13 +67,12 @@ func setupSyncDB(t *testing.T) *sql.DB {
 	if err != nil {
 		t.Fatalf("failed to setup DB: %v", err)
 	}
-	return db
 }
 
 func syncPivotIDs(t *testing.T, db *sql.DB, userID int) []int {
 	t.Helper()
 
-	rows, err := db.Query("SELECT role_id FROM sync_role_user WHERE user_id = ? ORDER BY role_id", userID)
+	rows, err := db.Query("SELECT role_id FROM sync_role_user WHERE user_id = $1 ORDER BY role_id", userID)
 	if err != nil {
 		t.Fatalf("failed to read pivot rows: %v", err)
 	}
@@ -163,5 +168,30 @@ func TestSync_InsideCallerTransactionParticipates(t *testing.T) {
 	got := syncPivotIDs(t, db, 1)
 	if !equalInts(got, []int{1, 2}) {
 		t.Errorf("expected the caller's rollback to undo Sync, got %v", got)
+	}
+}
+
+func TestSync_FailedAttachPreservesCallerTransaction(t *testing.T) {
+	assertSyncSavepoint(t, setupSyncDB(t))
+}
+
+func assertSyncSavepoint(t *testing.T, db *sql.DB) {
+	t.Helper()
+	ctx := context.Background()
+	m := New[SyncUser]().SetDB(db)
+	var syncErr error
+	err := m.Transaction(ctx, func(tx *Tx) error {
+		syncErr = m.WithTx(tx).Sync(ctx, &SyncUser{ID: 1}, "Roles", []any{1, 999}, nil)
+		_, err := tx.Tx.ExecContext(ctx, "UPDATE sync_users SET name = 'updated' WHERE id = 1")
+		return err
+	})
+	if syncErr == nil {
+		t.Fatal("expected Sync to fail on the pivot CHECK constraint")
+	}
+	if err != nil {
+		t.Fatalf("caller could not continue its transaction: %v", err)
+	}
+	if got := syncPivotIDs(t, db, 1); !equalInts(got, []int{1, 2}) {
+		t.Fatalf("failed Sync changed associations: %v", got)
 	}
 }

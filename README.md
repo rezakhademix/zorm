@@ -2408,7 +2408,7 @@ err = zorm.New[User]().Detach(ctx, user, "Roles", nil)
 
 The read, the DELETE and the INSERT run in a single transaction, so a failing
 attach cannot leave the association half-synced. When the model is already bound
-to a transaction (`WithTx`), that one is used instead of opening a nested one.
+to a transaction (`WithTx`), a savepoint rolls back a failed sync within it.
 
 ```go
 user := &User{ID: 1}
@@ -3212,8 +3212,10 @@ query or callback runs. `Chunk` uses an ordered cursor and adds the primary
 key as a tie-breaker. Deleting processed rows or changing their filter values
 does not shift later batches. Keep ordering columns unchanged while iterating.
 Order columns must belong to the model; they are included in limited projections
-so the next cursor can be read. An initial offset applies only to the first
-batch. The callback can return an error to stop iteration.
+so the next cursor can be read. Include the primary key and all order columns
+explicitly in a `DISTINCT` projection. `Chunk` rejects joined queries because
+multiple rows can share the same primary key. An initial offset applies only
+to the first batch. The callback can return an error to stop iteration.
 
 ```go
 // Export in ordered batches and release tracking after each batch

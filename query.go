@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql/driver"
 	"fmt"
+	"math"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -423,6 +425,8 @@ func (m *Model[T]) OrWhereNotNull(column string) *Model[T] {
 // Chunk processes the results in chunks to save memory.
 // Uses Clone() for each iteration to avoid mutating the original query state.
 // A non-positive size returns an error before any query is executed.
+// Joins are unsupported because they can repeat the primary key across rows.
+// DISTINCT projections must include the cursor columns.
 func (m *Model[T]) Chunk(ctx context.Context, size int, callback func([]*T) error) error {
 	if size <= 0 {
 		return fmt.Errorf("zorm: Chunk: size must be positive, got %d", size)
@@ -433,6 +437,9 @@ func (m *Model[T]) Chunk(ctx context.Context, size int, callback func([]*T) erro
 	}
 	if err := m.validateDerivedRead(); err != nil {
 		return err
+	}
+	if len(m.joins) > 0 {
+		return fmt.Errorf("zorm: %w: Chunk cannot guarantee a unique cursor for joined rows", ErrInvalidModel)
 	}
 
 	base := m.Clone()
@@ -459,6 +466,9 @@ func (m *Model[T]) Chunk(ctx context.Context, size int, callback func([]*T) erro
 	base.orderBys = orders
 	fields := make([]*FieldInfo, len(orders))
 	columns := make([]string, len(orders))
+	tablePrefix := tableReference(m.TableName()) + "."
+	distinct := m.distinct && len(m.distinctOn) == 0
+	allColumns := slices.Contains(m.columns, "*") || slices.Contains(m.columns, tablePrefix+"*")
 	for i, order := range orders {
 		columns[i] = strings.Fields(order)[0]
 		parts := strings.Split(columns[i], ".")
@@ -466,8 +476,16 @@ func (m *Model[T]) Chunk(ctx context.Context, size int, callback func([]*T) erro
 		if fields[i] == nil {
 			return fmt.Errorf("zorm: %w: Chunk order column %q", ErrColumnNotFound, columns[i])
 		}
-		if len(base.columns) > 0 {
+		if len(m.columns) == 0 {
+			continue
+		}
+		if !distinct {
 			base.columns = append(base.columns, columns[i])
+		} else if !allColumns {
+			bare := parts[len(parts)-1]
+			if !slices.Contains(m.columns, bare) && !slices.Contains(m.columns, tablePrefix+bare) {
+				return fmt.Errorf("zorm: %w: Chunk requires DISTINCT projection to include cursor column %q", ErrInvalidModel, columns[i])
+			}
 		}
 	}
 	var cursor []any
@@ -826,16 +844,25 @@ type PaginationResult[T any] struct {
 	LastPage    int   `json:"last_page"`
 }
 
+func paginationBounds(page, perPage int) (int, int, int, error) {
+	page = max(page, 1)
+	if perPage < 1 {
+		perPage = 15
+	}
+	if page-1 > math.MaxInt/perPage {
+		return 0, 0, 0, fmt.Errorf("zorm: %w: pagination offset overflows int for page %d and page size %d", ErrInvalidModel, page, perPage)
+	}
+	return page, perPage, (page - 1) * perPage, nil
+}
+
 // Paginate executes the query with pagination.
 // Uses Clone() to avoid mutating the original query state.
 // If page is less than 1, it defaults to 1.
 // If perPage is less than 1, it defaults to 15.
 func (m *Model[T]) Paginate(ctx context.Context, page, perPage int) (*PaginationResult[T], error) {
-	if page < 1 {
-		page = 1
-	}
-	if perPage < 1 {
-		perPage = 15
+	page, perPage, offset, err := paginationBounds(page, perPage)
+	if err != nil {
+		return nil, err
 	}
 
 	total, err := m.Count(ctx)
@@ -845,7 +872,6 @@ func (m *Model[T]) Paginate(ctx context.Context, page, perPage int) (*Pagination
 
 	// Clone to avoid mutating the original model's limit/offset
 	q := m.Clone()
-	offset := (page - 1) * perPage
 	q.limit = perPage
 	q.offset = offset
 
@@ -885,16 +911,13 @@ func (m *Model[T]) SimplePaginate(ctx context.Context, page, perPage int) (*Pagi
 	if err := m.validateDerivedRead(); err != nil {
 		return nil, err
 	}
-	if page < 1 {
-		page = 1
-	}
-	if perPage < 1 {
-		perPage = 15
+	page, perPage, offset, err := paginationBounds(page, perPage)
+	if err != nil {
+		return nil, err
 	}
 
 	// Clone to avoid mutating the original model's limit/offset
 	q := m.Clone()
-	offset := (page - 1) * perPage
 	q.limit = perPage
 	q.offset = offset
 

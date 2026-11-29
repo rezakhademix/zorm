@@ -44,7 +44,8 @@ func TestSyncReadFailure_NoWritesFromIncompletePivotState(t *testing.T) {
 							onCommit:   func() { commits++ },
 							onRollback: func() { rollbacks++ },
 							onExec: func(query string) {
-								if !strings.HasSuffix(query, "FOR UPDATE") {
+								switch strings.Fields(query)[0] {
+								case "INSERT", "UPDATE", "DELETE":
 									writes++
 								}
 							},
