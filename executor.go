@@ -16,17 +16,19 @@ import (
 	"time"
 )
 
+type queryExecutor interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
 // queryer returns the appropriate query executor based on transaction state and resolver configuration.
 // If a transaction is active (m.tx != nil), it returns the transaction executor.
 // If a resolver is configured via GetGlobalResolver(), it routes based on forcePrimary/forceReplica flags.
 // Otherwise, it returns the database connection executor.
 // This allows the ORM to seamlessly work with both transactional and non-transactional contexts,
 // as well as primary/replica setups.
-func (m *Model[T]) queryer() interface {
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
-} {
+func (m *Model[T]) queryer() queryExecutor {
 	// Transactions always use their own connection
 	if m.tx != nil {
 		return m.tx
@@ -42,6 +44,21 @@ func (m *Model[T]) queryer() interface {
 		return m.db
 	}
 	return GetGlobalDB()
+}
+
+func checkedReadQueryer(q queryExecutor) (queryExecutor, error) {
+	if db, ok := q.(*sql.DB); ok && db == nil {
+		return nil, ErrNilDatabase
+	}
+	return q, nil
+}
+
+func (m *Model[T]) queryReadRows(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	handle, err := checkedReadQueryer(m.queryer())
+	if err != nil {
+		return nil, err
+	}
+	return handle.QueryContext(ctx, query, args...)
 }
 
 // resolveDB determines which database connection to use based on resolver configuration.
@@ -67,11 +84,7 @@ func (m *Model[T]) resolveDB(resolver *DBResolver) *sql.DB {
 
 // queryerForWrite returns the primary database for write operations.
 // This should be used by Create, Update, Delete, and other write methods.
-func (m *Model[T]) queryerForWrite() interface {
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
-} {
+func (m *Model[T]) queryerForWrite() queryExecutor {
 	// Transactions always use their own connection
 	if m.tx != nil {
 		return m.tx
@@ -141,11 +154,7 @@ func stmtCacheKey(db *sql.DB, query string) string {
 // Statements prepared on a *sql.DB are cached per handle. Statements prepared
 // on a *sql.Tx are never cached: they die with their transaction, so caching
 // them would hand a closed statement to a later caller.
-func (m *Model[T]) prepareStmtWithQueryer(ctx context.Context, query string, q interface {
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
-}) (*sql.Stmt, func(), error) {
+func (m *Model[T]) prepareStmtWithQueryer(ctx context.Context, query string, q queryExecutor) (*sql.Stmt, func(), error) {
 	switch handle := q.(type) {
 	case *sql.DB:
 		if handle == nil {
@@ -180,43 +189,35 @@ func (m *Model[T]) prepareStmtWithQueryer(ctx context.Context, query string, q i
 	}
 }
 
-// prepareStmt returns a prepared statement for the given query.
-// If statement caching is enabled (m.stmtCache != nil), it attempts to:
-// 1. Retrieve the statement from cache
-// 2. If not found, prepare the statement and cache it
-// If caching is not enabled, it prepares the statement directly without caching.
-//
-// Returns the statement and a release function. The caller MUST call the release function
-// when finished using the statement.
-func (m *Model[T]) prepareStmt(ctx context.Context, query string) (*sql.Stmt, func(), error) {
-	return m.prepareStmtWithQueryer(ctx, query, m.queryer())
-}
-
 // prepareStmtForWrite returns a prepared statement for write operations.
-// Similar to prepareStmt but uses queryerForWrite to ensure primary database is used.
+// It uses queryerForWrite to ensure the primary database is used.
 func (m *Model[T]) prepareStmtForWrite(ctx context.Context, query string) (*sql.Stmt, func(), error) {
 	return m.prepareStmtWithQueryer(ctx, query, m.queryerForWrite())
 }
 
 // Get executes the query and returns a slice of results.
 func (m *Model[T]) Get(ctx context.Context) ([]*T, error) {
+	return m.get(ctx, nil)
+}
+
+func (m *Model[T]) get(ctx context.Context, beforeFind func([]*T) error) ([]*T, error) {
 	if err := m.GetBuildErr(); err != nil {
 		return nil, err
 	}
-	if err := m.validateDatabase(false); err != nil {
+	handle, err := checkedReadQueryer(m.queryer())
+	if err != nil {
 		return nil, err
 	}
 
 	query, args := m.buildSelectQuery()
 
 	var rows *sql.Rows
-	var err error
 
 	// Use prepared statement if caching is enabled
 	if m.stmtCache != nil {
 		var stmt *sql.Stmt
 		var release func()
-		stmt, release, err = m.prepareStmt(ctx, rebind(query))
+		stmt, release, err = m.prepareStmtWithQueryer(ctx, rebind(query), handle)
 		if err != nil {
 			return nil, WrapQueryError("PREPARE", query, args, err)
 		}
@@ -224,7 +225,7 @@ func (m *Model[T]) Get(ctx context.Context) ([]*T, error) {
 
 		rows, err = stmt.QueryContext(ctx, args...)
 	} else {
-		rows, err = m.queryer().QueryContext(ctx, rebind(query), args...)
+		rows, err = handle.QueryContext(ctx, rebind(query), args...)
 	}
 
 	if err != nil {
@@ -232,10 +233,24 @@ func (m *Model[T]) Get(ctx context.Context) ([]*T, error) {
 	}
 	defer rows.Close()
 
-	results, err := m.scanRows(ctx, rows)
+	results, err := m.scanRows(rows)
 	if err != nil {
 		return nil, WrapQueryError("SCAN", query, args, err)
 	}
+
+	if beforeFind != nil && len(results) > 0 {
+		if err := beforeFind(results); err != nil {
+			return nil, err
+		}
+	}
+	for _, entity := range results {
+		if hook, ok := any(entity).(interface{ AfterFind(context.Context) error }); ok {
+			if err := hook.AfterFind(ctx); err != nil {
+				return nil, WrapQueryError("SCAN", query, args, err)
+			}
+		}
+	}
+	m.loadAccessors(results)
 
 	if err := m.loadRelations(ctx, results); err != nil {
 		return nil, err
@@ -319,24 +334,20 @@ func (m *Model[T]) Pluck(ctx context.Context, column string) ([]any, error) {
 	q := m.Clone()
 	q.columns = []string{column}
 
-	if err := m.validateDatabase(false); err != nil {
+	handle, err := checkedReadQueryer(q.queryer())
+	if err != nil {
 		return nil, err
 	}
 
 	query, args := q.buildSelectQuery()
 
-	rows, err := q.queryer().QueryContext(ctx, rebind(query), args...)
+	rows, err := handle.QueryContext(ctx, rebind(query), args...)
 	if err != nil {
 		return nil, WrapQueryError("SELECT", query, args, err)
 	}
 	defer rows.Close()
 
-	// Pre-allocate results slice based on limit or default capacity
-	initialCap := q.limit
-	if initialCap <= 0 {
-		initialCap = 64 // Default capacity for unbounded queries
-	}
-	results := make([]any, 0, initialCap)
+	results := make([]any, 0, initialResultCapacity(q.limit))
 
 	for rows.Next() {
 		var val any
@@ -427,18 +438,18 @@ func (m *Model[T]) Count(ctx context.Context) (int64, error) {
 	args := append(cteArgs, q.args...)
 	args = append(args, q.havingArgs...)
 
-	if err := m.validateDatabase(false); err != nil {
+	handle, err := checkedReadQueryer(q.queryer())
+	if err != nil {
 		return 0, err
 	}
 
 	var count int64
-	var err error
 
 	// Use prepared statement if caching is enabled
 	if q.stmtCache != nil {
 		var stmt *sql.Stmt
 		var release func()
-		stmt, release, err = q.prepareStmt(ctx, rebind(query))
+		stmt, release, err = q.prepareStmtWithQueryer(ctx, rebind(query), handle)
 		if err != nil {
 			return 0, WrapQueryError("PREPARE", query, args, err)
 		}
@@ -446,7 +457,7 @@ func (m *Model[T]) Count(ctx context.Context) (int64, error) {
 
 		err = stmt.QueryRowContext(ctx, args...).Scan(&count)
 	} else {
-		err = q.queryer().QueryRowContext(ctx, rebind(query), args...).Scan(&count)
+		err = handle.QueryRowContext(ctx, rebind(query), args...).Scan(&count)
 	}
 
 	if err == sql.ErrNoRows {
@@ -470,7 +481,8 @@ func (m *Model[T]) Exists(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	// Clone to avoid mutating shared state (thread-safe)
-	if err := m.validateDatabase(false); err != nil {
+	handle, err := checkedReadQueryer(m.queryer())
+	if err != nil {
 		return false, err
 	}
 
@@ -518,13 +530,12 @@ func (m *Model[T]) Exists(ctx context.Context) (bool, error) {
 	args = append(args, q.havingArgs...)
 
 	var exists int
-	var err error
 
 	// Use prepared statement if caching is enabled
 	if q.stmtCache != nil {
 		var stmt *sql.Stmt
 		var release func()
-		stmt, release, err = q.prepareStmt(ctx, rebind(query))
+		stmt, release, err = q.prepareStmtWithQueryer(ctx, rebind(query), handle)
 		if err != nil {
 			return false, WrapQueryError("PREPARE", query, args, err)
 		}
@@ -532,7 +543,7 @@ func (m *Model[T]) Exists(ctx context.Context) (bool, error) {
 
 		err = stmt.QueryRowContext(ctx, args...).Scan(&exists)
 	} else {
-		err = q.queryer().QueryRowContext(ctx, rebind(query), args...).Scan(&exists)
+		err = handle.QueryRowContext(ctx, rebind(query), args...).Scan(&exists)
 	}
 
 	if err == sql.ErrNoRows {
@@ -611,18 +622,18 @@ func (m *Model[T]) aggregateFloat64(ctx context.Context, function, column string
 	query := sb.String()
 	args := append(cteArgs, q.args...)
 
-	if err := m.validateDatabase(false); err != nil {
+	handle, err := checkedReadQueryer(q.queryer())
+	if err != nil {
 		return 0, err
 	}
 
 	var result sql.NullFloat64
-	var err error
 
 	// Use prepared statement if caching is enabled
 	if q.stmtCache != nil {
 		var stmt *sql.Stmt
 		var release func()
-		stmt, release, err = q.prepareStmt(ctx, rebind(query))
+		stmt, release, err = q.prepareStmtWithQueryer(ctx, rebind(query), handle)
 		if err != nil {
 			return 0, WrapQueryError("PREPARE", query, args, err)
 		}
@@ -630,7 +641,7 @@ func (m *Model[T]) aggregateFloat64(ctx context.Context, function, column string
 
 		err = stmt.QueryRowContext(ctx, args...).Scan(&result)
 	} else {
-		err = q.queryer().QueryRowContext(ctx, rebind(query), args...).Scan(&result)
+		err = handle.QueryRowContext(ctx, rebind(query), args...).Scan(&result)
 	}
 
 	if err != nil {
@@ -697,18 +708,18 @@ func (m *Model[T]) CountOver(ctx context.Context, column string) (map[string]int
 	query := sb.String()
 	args := append(cteArgs, q.args...)
 
-	if err := m.validateDatabase(false); err != nil {
+	handle, err := checkedReadQueryer(q.queryer())
+	if err != nil {
 		return nil, err
 	}
 
 	var rows *sql.Rows
-	var err error
 
 	// Use prepared statement if caching is enabled
 	if q.stmtCache != nil {
 		var stmt *sql.Stmt
 		var release func()
-		stmt, release, err = q.prepareStmt(ctx, rebind(query))
+		stmt, release, err = q.prepareStmtWithQueryer(ctx, rebind(query), handle)
 		if err != nil {
 			return nil, WrapQueryError("PREPARE", query, args, err)
 		}
@@ -716,7 +727,7 @@ func (m *Model[T]) CountOver(ctx context.Context, column string) (map[string]int
 
 		rows, err = stmt.QueryContext(ctx, args...)
 	} else {
-		rows, err = q.queryer().QueryContext(ctx, rebind(query), args...)
+		rows, err = handle.QueryContext(ctx, rebind(query), args...)
 	}
 
 	if err != nil {
@@ -832,6 +843,8 @@ func (m *Model[T]) buildSelectQuery() (string, []any) {
 	if m.limit > 0 {
 		sb.WriteString(" LIMIT ")
 		sb.WriteString(strconv.Itoa(m.limit))
+	} else if m.offset > 0 && m.effectiveDialect() == DialectSQLite {
+		sb.WriteString(" LIMIT -1")
 	}
 
 	if m.offset > 0 {
@@ -1058,26 +1071,24 @@ func (m *Model[T]) fillScanDestinations(fields []*FieldInfo, val reflect.Value, 
 	}
 }
 
+func initialResultCapacity(limit int) int {
+	if limit <= 0 {
+		return 64
+	}
+	return min(limit, 1024)
+}
+
 // scanRows scans sql.Rows into a slice of *T.
 // It uses pre-calculated field mapping and reused destination slice for performance.
 // Automatically tracks original values for dirty checking.
 // If a tracking scope is configured, entities are registered with the scope.
-//
-// ctx is the context driving the query, not the model's stored one: an AfterFind
-// hook that issues DB work has to be cancellable with the caller's request, and
-// hooks reading request-scoped values need the caller's context to find them.
-func (m *Model[T]) scanRows(ctx context.Context, rows *sql.Rows) ([]*T, error) {
+func (m *Model[T]) scanRows(rows *sql.Rows) ([]*T, error) {
 	columns, err := rows.Columns()
 	if err != nil {
 		return nil, err
 	}
 
-	// Pre-allocate results slice based on limit or default capacity
-	initialCap := m.limit
-	if initialCap <= 0 {
-		initialCap = 64 // Default capacity for unbounded queries
-	}
-	results := make([]*T, 0, initialCap)
+	results := make([]*T, 0, initialResultCapacity(m.limit))
 
 	// Prepare mapping and destination slice once
 	fields := m.mapColumns(columns)
@@ -1108,19 +1119,6 @@ func (m *Model[T]) scanRows(ctx context.Context, rows *sql.Rows) ([]*T, error) {
 		return nil, err
 	}
 
-	// Hooks may query the database, so release the buffered result set first.
-	for _, entity := range results {
-		// AfterFind Hook
-		if hook, ok := any(entity).(interface{ AfterFind(context.Context) error }); ok {
-			if err := hook.AfterFind(ctx); err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	// Load Accessors
-	m.loadAccessors(results)
-
 	return results, nil
 }
 
@@ -1138,12 +1136,8 @@ func (m *Model[T]) Cursor(ctx context.Context) (*Cursor[T], error) {
 		return nil, fmt.Errorf("zorm: Cursor does not support eager relation loading (With/WithCallback/WithMorph); use Get() instead")
 	}
 
-	if err := m.validateDatabase(false); err != nil {
-		return nil, err
-	}
-
 	query, args := m.buildSelectQuery()
-	rows, err := m.queryer().QueryContext(ctx, rebind(query), args...)
+	rows, err := m.queryReadRows(ctx, rebind(query), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1350,6 +1344,7 @@ func (m *Model[T]) FirstOrCreate(ctx context.Context, attributes map[string]any,
 
 // UpdateOrCreate finds a record matching attributes and updates it with values, or creates it.
 // If found, updates the record with values. If not found, creates a new record with merged attributes+values.
+// When a projection is set, the lookup also selects the model's primary key.
 //
 // Like FirstOrCreate, the find-then-create pair is not atomic. When the INSERT
 // loses to a concurrent caller, UpdateOrCreate re-runs the lookup once and
@@ -1364,7 +1359,12 @@ func (m *Model[T]) UpdateOrCreate(ctx context.Context, attributes map[string]any
 		values = make(map[string]any)
 	}
 
-	result, err := m.findByAttributes(ctx, attributes)
+	lookup := m
+	if len(m.columns) > 0 {
+		lookup = m.Clone()
+		lookup.columns = append(lookup.columns, tableReference(m.TableName())+"."+m.modelInfo.PrimaryKey)
+	}
+	result, err := lookup.findByAttributes(ctx, attributes)
 	if err != nil {
 		return nil, err
 	}
@@ -1387,7 +1387,7 @@ func (m *Model[T]) UpdateOrCreate(ctx context.Context, attributes map[string]any
 			return nil, err
 		}
 		// Lost the race: update the row the winner inserted instead.
-		raced, findErr := m.findByAttributes(ctx, attributes)
+		raced, findErr := lookup.findByAttributes(ctx, attributes)
 		if findErr != nil {
 			return nil, findErr
 		}

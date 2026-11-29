@@ -126,7 +126,7 @@ func TestReadFailures_MalformedRowsAndClosedRows(t *testing.T) {
 			if dynamic {
 				_, err = m.scanRowsDynamic(ctx, rows, m.modelInfo)
 			} else {
-				_, err = m.scanRows(ctx, rows)
+				_, err = m.scanRows(rows)
 			}
 			if err == nil || !strings.Contains(err.Error(), "not an integer") {
 				t.Fatalf("expected scan conversion failure, got %v", err)
@@ -135,7 +135,7 @@ func TestReadFailures_MalformedRowsAndClosedRows(t *testing.T) {
 			if dynamic {
 				_, err = m.scanRowsDynamic(ctx, rows, m.modelInfo)
 			} else {
-				_, err = m.scanRows(ctx, rows)
+				_, err = m.scanRows(rows)
 			}
 			if err == nil {
 				t.Error("closed rows should not be readable")

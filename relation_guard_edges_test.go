@@ -3,6 +3,7 @@ package zorm
 import (
 	"context"
 	"database/sql/driver"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -120,7 +121,7 @@ func TestRelationGuards_ForeignFieldFallbacksAndMissingMorphFields(t *testing.T)
 	if rc := extractRelationConstraints(MorphTo[any]{}, func(any) {}, ctx, m.db); rc != nil {
 		t.Error("dynamic morph target should not construct an untyped query")
 	}
-	if rc := extractRelationConstraints(HasMany[failureChild]{}, 42, ctx, m.db); rc != nil {
-		t.Error("non-function callback generated constraints")
+	if rc := extractRelationConstraints(HasMany[failureChild]{}, 42, ctx, m.db); rc == nil || !errors.Is(rc.buildErr, ErrInvalidRelation) {
+		t.Error("non-function callback should return ErrInvalidRelation")
 	}
 }

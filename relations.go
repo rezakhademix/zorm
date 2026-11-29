@@ -895,7 +895,7 @@ func (m *Model[T]) loadBelongsToMany(ctx context.Context, results []*T, relConfi
 	}
 	pivotSb.WriteString(inFrag)
 
-	rows, err := m.queryer().QueryContext(ctx, rebind(pivotSb.String()), args...)
+	rows, err := m.queryReadRows(ctx, rebind(pivotSb.String()), args...)
 	if err != nil {
 		return err
 	}
@@ -1211,16 +1211,18 @@ func extractRelationConstraints(rel Relation, callback any, ctx context.Context,
 
 	// Apply callback via reflection
 	fnVal := reflect.ValueOf(callback)
-	if fnVal.Kind() != reflect.Func {
-		return nil
+	modelVal := reflect.ValueOf(relatedModel)
+	if fnVal.Kind() != reflect.Func || fnVal.IsNil() || fnVal.Type().IsVariadic() ||
+		fnVal.Type().NumIn() != 1 || !modelVal.Type().AssignableTo(fnVal.Type().In(0)) {
+		return &relationConstraints{buildErr: fmt.Errorf("zorm: %w: WithCallback requires a function accepting %T, got %T", ErrInvalidRelation, relatedModel, callback)}
 	}
-	fnVal.Call([]reflect.Value{reflect.ValueOf(relatedModel)})
+	fnVal.Call([]reflect.Value{modelVal})
 
 	// Extract constraints from the populated model
 	rc := &relationConstraints{}
 
 	// A validation failure inside the callback wins over everything else.
-	if getBuildErr := reflect.ValueOf(relatedModel).MethodByName("GetBuildErr"); getBuildErr.IsValid() {
+	if getBuildErr := modelVal.MethodByName("GetBuildErr"); getBuildErr.IsValid() {
 		if result := getBuildErr.Call(nil); len(result) > 0 {
 			if err, ok := result[0].Interface().(error); ok && err != nil {
 				rc.buildErr = err
@@ -1230,14 +1232,14 @@ func extractRelationConstraints(rel Relation, callback any, ctx context.Context,
 	}
 
 	// Extract wheres and args
-	if getWheres := reflect.ValueOf(relatedModel).MethodByName("GetWheres"); getWheres.IsValid() {
+	if getWheres := modelVal.MethodByName("GetWheres"); getWheres.IsValid() {
 		if result := getWheres.Call(nil); len(result) > 0 {
 			if wheres, ok := result[0].Interface().([]string); ok {
 				rc.wheres = wheres
 			}
 		}
 	}
-	if getArgs := reflect.ValueOf(relatedModel).MethodByName("GetArgs"); getArgs.IsValid() {
+	if getArgs := modelVal.MethodByName("GetArgs"); getArgs.IsValid() {
 		if result := getArgs.Call(nil); len(result) > 0 {
 			if args, ok := result[0].Interface().([]any); ok {
 				rc.args = args
@@ -1246,15 +1248,14 @@ func extractRelationConstraints(rel Relation, callback any, ctx context.Context,
 	}
 
 	// Extract orderBys and limit via exported getter methods
-	modelReflect := reflect.ValueOf(relatedModel)
-	if getOrderBys := modelReflect.MethodByName("GetOrderBys"); getOrderBys.IsValid() {
+	if getOrderBys := modelVal.MethodByName("GetOrderBys"); getOrderBys.IsValid() {
 		if result := getOrderBys.Call(nil); len(result) > 0 {
 			if obs, ok := result[0].Interface().([]string); ok {
 				rc.orderBys = obs
 			}
 		}
 	}
-	if getLimit := modelReflect.MethodByName("GetLimit"); getLimit.IsValid() {
+	if getLimit := modelVal.MethodByName("GetLimit"); getLimit.IsValid() {
 		if result := getLimit.Call(nil); len(result) > 0 {
 			rc.limit = int(result[0].Int())
 		}
@@ -1347,7 +1348,7 @@ func (m *Model[T]) loadRelationQuery(ctx context.Context, relatedInfo *ModelInfo
 
 	query := buildRelationQuery(cols, table, where.String(), key, constraints)
 
-	rows, err := m.queryer().QueryContext(ctx, rebind(query), args...)
+	rows, err := m.queryReadRows(ctx, rebind(query), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1452,7 +1453,7 @@ func (m *Model[T]) loadMorphOneOrMany(ctx context.Context, results []*T, relConf
 	query := buildRelationQuery(cols, tableName, where.String(), idColumn, constraints)
 
 	// Execute
-	rows, err := m.queryer().QueryContext(ctx, rebind(query), args...)
+	rows, err := m.queryReadRows(ctx, rebind(query), args...)
 	if err != nil {
 		return err
 	}
@@ -1936,7 +1937,7 @@ func (m *Model[T]) loadBelongsToManyDynamic(ctx context.Context, results []any, 
 	}
 	pivotSb.WriteString(inFrag)
 
-	rows, err := m.queryer().QueryContext(ctx, rebind(pivotSb.String()), args...)
+	rows, err := m.queryReadRows(ctx, rebind(pivotSb.String()), args...)
 	if err != nil {
 		return err
 	}
@@ -2130,7 +2131,7 @@ func (m *Model[T]) loadMorphOneOrManyDynamic(ctx context.Context, results []any,
 		args = append(args, constraints.args...)
 	}
 	query := buildRelationQuery(cols, tableName, where.String(), idColumn, constraints)
-	rows, err := m.queryer().QueryContext(ctx, rebind(query), args...)
+	rows, err := m.queryReadRows(ctx, rebind(query), args...)
 	if err != nil {
 		return err
 	}

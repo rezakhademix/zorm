@@ -471,6 +471,21 @@ func (m *Model[T]) Chunk(ctx context.Context, size int, callback func([]*T) erro
 		}
 	}
 	var cursor []any
+	captureCursor := func(results []*T) error {
+		last := reflect.ValueOf(results[len(results)-1]).Elem()
+		cursor = make([]any, len(fields))
+		for i, field := range fields {
+			value, err := driver.DefaultParameterConverter.ConvertValue(fieldDatabaseValue(last.FieldByIndex(field.Index)))
+			if err != nil {
+				return err
+			}
+			if bytes, ok := value.([]byte); ok {
+				value = append([]byte(nil), bytes...)
+			}
+			cursor[i] = value
+		}
+		return nil
+	}
 	for {
 		q := base.Clone()
 		q.limit = size
@@ -509,24 +524,12 @@ func (m *Model[T]) Chunk(ctx context.Context, size int, callback func([]*T) erro
 				}
 			})
 		}
-		results, err := q.Get(ctx)
+		results, err := q.get(ctx, captureCursor)
 		if err != nil {
 			return err
 		}
 		if len(results) == 0 {
 			break
-		}
-		// Capture the next cursor before the callback changes or deletes rows.
-		last := reflect.ValueOf(results[len(results)-1]).Elem()
-		cursor = make([]any, len(fields))
-		for i, field := range fields {
-			cursor[i], err = driver.DefaultParameterConverter.ConvertValue(fieldDatabaseValue(last.FieldByIndex(field.Index)))
-			if err != nil {
-				return err
-			}
-			if value, ok := cursor[i].([]byte); ok {
-				cursor[i] = append([]byte(nil), value...)
-			}
 		}
 		if err := callback(results); err != nil {
 			return err

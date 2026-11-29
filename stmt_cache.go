@@ -37,7 +37,7 @@ const minStmtShardCapacity = 8
 type StmtCache struct {
 	shards   []*stmtCacheShard
 	capacity int
-	closed   atomic.Bool // Set to true after Close/Clear to signal release() to close stmts directly
+	closed   atomic.Bool
 }
 
 // stmtCacheShard represents a single shard of the cache with its own lock.
@@ -112,6 +112,9 @@ func (c *StmtCache) Get(query string) (*sql.Stmt, func()) {
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
+	if c.closed.Load() {
+		return nil, nil
+	}
 	if entry, exists := shard.items[query]; exists {
 		shard.lruList.MoveToFront(entry.element)
 		atomic.AddInt32(&entry.refCount, 1)
@@ -128,16 +131,22 @@ func (c *StmtCache) Get(query string) (*sql.Stmt, func()) {
 // evicted (and closed when no longer in use) before adding the new statement.
 //
 // If a statement with the same query already exists, it will be replaced.
+// A closed cache closes the supplied statement without retaining it.
 func (c *StmtCache) Put(query string, stmt *sql.Stmt) {
 	shard := c.getShard(query)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
-	c.putLocked(shard, query, stmt)
+	if c.putLocked(shard, query, stmt) == nil && stmt != nil {
+		_ = stmt.Close()
+	}
 }
 
 // putLocked is the internal implementation of Put, assumes lock is held.
 func (c *StmtCache) putLocked(shard *stmtCacheShard, query string, stmt *sql.Stmt) *cacheEntry {
+	if c.closed.Load() {
+		return nil
+	}
 	// If entry already exists, update it?
 	// It's tricky to update an existing entry safely if it's in use.
 	// We should evict the old one and add new one.
@@ -166,12 +175,20 @@ func (c *StmtCache) putLocked(shard *stmtCacheShard, query string, stmt *sql.Stm
 // an incremented reference count. This avoids race conditions where the
 // statement could be evicted between Put and Get calls.
 // Returns the statement and a release function. The caller MUST call the release function.
+// If the cache is closed, it returns the uncached statement and release closes it.
 func (c *StmtCache) PutAndGet(query string, stmt *sql.Stmt) (*sql.Stmt, func()) {
 	shard := c.getShard(query)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
 	entry := c.putLocked(shard, query, stmt)
+	if entry == nil {
+		return stmt, func() {
+			if stmt != nil {
+				_ = stmt.Close()
+			}
+		}
+	}
 	atomic.AddInt32(&entry.refCount, 1)
 	return entry.stmt, func() {
 		c.release(shard, entry)
@@ -209,8 +226,7 @@ func (c *StmtCache) release(shard *stmtCacheShard, entry *cacheEntry) {
 	defer shard.mu.Unlock()
 
 	newCount := atomic.AddInt32(&entry.refCount, -1)
-	// If refCount is now 0 and it was evicted (or cache was closed) while we were using it, close it.
-	if newCount == 0 && (entry.evicted || c.closed.Load()) && entry.stmt != nil {
+	if newCount == 0 && entry.evicted && entry.stmt != nil {
 		_ = entry.stmt.Close()
 		entry.stmt = nil // Prevent double-close
 	}

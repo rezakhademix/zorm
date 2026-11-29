@@ -90,13 +90,14 @@ func (r *DBResolver) Primary() *sql.DB {
 	return r.primary
 }
 
-// Replica returns a replica based on the load balancer strategy.
+// Replica returns the selected replica, falling back to the primary if none is selected.
 func (r *DBResolver) Replica() *sql.DB {
-	if len(r.replicas) == 0 {
-		// Fallback to primary if no replicas configured
-		return r.primary
+	if len(r.replicas) > 0 && r.lb != nil {
+		if db := r.lb.Next(r.replicas); db != nil {
+			return db
+		}
 	}
-	return r.lb.Next(r.replicas)
+	return r.primary
 }
 
 // ReplicaAt returns a specific replica by index.

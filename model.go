@@ -17,9 +17,10 @@ var modelPools sync.Map
 // globalDB is the atomic pointer to the global database connection pool.
 // Use GetGlobalDB() and SetGlobalDB() for thread-safe access.
 var globalDB atomic.Pointer[sql.DB]
+var globalDBMu sync.Mutex
 
 // GlobalDB is the global database connection pool.
-// For thread-safe access in concurrent code, prefer SetGlobalDB() for writes.
+// Direct access must not be concurrent. Use GetGlobalDB and SetGlobalDB instead.
 // Reads via GetGlobalDB() will check both this variable and the atomic pointer
 // for backwards compatibility with code that directly assigns to GlobalDB.
 var GlobalDB *sql.DB
@@ -34,12 +35,16 @@ func GetGlobalDB() *sql.DB {
 	}
 	// Fall back to deprecated variable for backwards compatibility
 	// This allows existing code that does "GlobalDB = db" to keep working
+	globalDBMu.Lock()
+	defer globalDBMu.Unlock()
 	return GlobalDB
 }
 
 // SetGlobalDB sets the global database connection in a thread-safe manner.
 // This also updates the GlobalDB variable for backwards compatibility.
 func SetGlobalDB(db *sql.DB) {
+	globalDBMu.Lock()
+	defer globalDBMu.Unlock()
 	globalDB.Store(db)
 	GlobalDB = db // Keep in sync for backwards compatibility
 }
