@@ -10,7 +10,7 @@ import (
 
 func TestBatchFailures_TransactionBoundaries(t *testing.T) {
 	ctx := context.Background()
-	for _, batch := range []string{"mixed keys", "multiple chunks"} {
+	for _, batch := range []string{"single batch", "mixed keys", "multiple chunks"} {
 		for _, mode := range []string{"begin", "query", "commit", "rollback"} {
 			t.Run(batch+"/"+mode, func(t *testing.T) {
 				failure := &failureDB{columns: []string{"id"}}
@@ -33,6 +33,9 @@ func TestBatchFailures_TransactionBoundaries(t *testing.T) {
 					}
 				}
 				entities := []*ExModel{{Name: "auto"}, {ID: 10, Name: "explicit"}}
+				if batch == "single batch" {
+					entities = entities[:1]
+				}
 				if batch == "multiple chunks" {
 					entities = make([]*ExModel, bulkInsertMaxRowsPerStmt+1)
 					for i := range entities {
@@ -46,6 +49,15 @@ func TestBatchFailures_TransactionBoundaries(t *testing.T) {
 				}
 				if batch == "mixed keys" && mode == "rollback" && !errors.Is(err, ErrRollbackFailed) {
 					t.Errorf("rollback failure lost: %v", err)
+				}
+				for i, entity := range entities {
+					want := 0
+					if batch == "mixed keys" && i == 1 {
+						want = 10
+					}
+					if entity.ID != want {
+						t.Fatalf("failed %s changed entity %d ID to %d, want %d", batch, i, entity.ID, want)
+					}
 				}
 			})
 		}

@@ -46,3 +46,39 @@ func TestUpdateOrCreate_PreservesUnselectedColumns(t *testing.T) {
 		})
 	}
 }
+
+type updateOrCreateHookItem struct {
+	ID   int
+	Name string
+}
+
+func (updateOrCreateHookItem) TableName() string { return "save_items" }
+
+func (item *updateOrCreateHookItem) AfterFind(context.Context) error {
+	item.ID = 2
+	return nil
+}
+
+func TestUpdateOrCreate_UsesKeyBeforeAfterFind(t *testing.T) {
+	db := setupSaveDB(t)
+	defer db.Close()
+	ctx := context.Background()
+	if _, err := db.Exec("UPDATE save_items SET name = 'keep' WHERE id = 2"); err != nil {
+		t.Fatal(err)
+	}
+	item, err := New[updateOrCreateHookItem]().SetDB(db).Select("name").
+		UpdateOrCreate(ctx, map[string]any{"id": 1}, map[string]any{"name": "changed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ClearOriginals(item)
+	for id, want := range map[int]string{1: "changed", 2: "keep"} {
+		var name string
+		if err := db.QueryRow("SELECT name FROM save_items WHERE id = ?", id).Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		if name != want {
+			t.Errorf("row %d name = %q, want %q", id, name, want)
+		}
+	}
+}

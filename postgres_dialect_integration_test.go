@@ -158,3 +158,18 @@ func TestPostgres_ConcurrentSyncReplacesAssociations(t *testing.T) {
 		t.Fatalf("concurrent Sync merged sets: %v", ids)
 	}
 }
+
+func TestPostgres_SyncFailedAttachPreservesCallerTransaction(t *testing.T) {
+	dsn := os.Getenv("ZORM_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("ZORM_POSTGRES_DSN is not set")
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	initSyncDB(t, db)
+	assertSyncSavepoint(t, db)
+}

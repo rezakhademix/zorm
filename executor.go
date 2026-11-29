@@ -262,10 +262,14 @@ func (m *Model[T]) get(ctx context.Context, beforeFind func([]*T) error) ([]*T, 
 // First executes the query and returns the first result.
 // Uses Clone() to avoid mutating the original query state.
 func (m *Model[T]) First(ctx context.Context) (*T, error) {
+	return m.first(ctx, nil)
+}
+
+func (m *Model[T]) first(ctx context.Context, beforeFind func([]*T) error) (*T, error) {
 	// Clone to avoid mutating the original model's limit
 	q := m.Clone()
 	q.limit = 1
-	results, err := q.Get(ctx)
+	results, err := q.get(ctx, beforeFind)
 	if err != nil {
 		return nil, err
 	}
@@ -1219,7 +1223,7 @@ func (c *Cursor[T]) Close() error {
 
 // findByAttributes runs the lookup half of FirstOrCreate / UpdateOrCreate.
 // Returns (nil, nil) when no row matches.
-func (m *Model[T]) findByAttributes(ctx context.Context, attributes map[string]any) (*T, error) {
+func (m *Model[T]) findByAttributes(ctx context.Context, attributes map[string]any, beforeFind func([]*T) error) (*T, error) {
 	// This lookup decides a write and must not use a lagging replica. The same
 	// rule applies when recovering from a concurrent duplicate-key insert.
 	q := m.lookupQuery().UsePrimary()
@@ -1228,7 +1232,7 @@ func (m *Model[T]) findByAttributes(ctx context.Context, attributes map[string]a
 		q = q.Where(k, attributes[k])
 	}
 
-	result, err := q.First(ctx)
+	result, err := q.first(ctx, beforeFind)
 	if err == nil {
 		return result, nil
 	}
@@ -1304,7 +1308,7 @@ func (m *Model[T]) FirstOrCreate(ctx context.Context, attributes map[string]any,
 		values = make(map[string]any)
 	}
 
-	result, err := m.findByAttributes(ctx, attributes)
+	result, err := m.findByAttributes(ctx, attributes, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1328,7 +1332,7 @@ func (m *Model[T]) FirstOrCreate(ctx context.Context, attributes map[string]any,
 			return nil, err
 		}
 		// Lost the race: someone inserted a matching row after our lookup.
-		raced, findErr := m.findByAttributes(ctx, attributes)
+		raced, findErr := m.findByAttributes(ctx, attributes, nil)
 		if findErr != nil {
 			return nil, findErr
 		}
@@ -1364,12 +1368,25 @@ func (m *Model[T]) UpdateOrCreate(ctx context.Context, attributes map[string]any
 		lookup = m.Clone()
 		lookup.columns = append(lookup.columns, tableReference(m.TableName())+"."+m.modelInfo.PrimaryKey)
 	}
-	result, err := lookup.findByAttributes(ctx, attributes)
+	var key reflect.Value
+	captureKey := func(results []*T) error {
+		pk := m.modelInfo.Columns[m.modelInfo.PrimaryKey]
+		if pk == nil {
+			return fmt.Errorf("zorm: %w: primary key field %q not found", ErrInvalidModel, m.modelInfo.PrimaryKey)
+		}
+		field := reflect.ValueOf(results[0]).Elem().FieldByIndex(pk.Index)
+		key = reflect.New(field.Type()).Elem()
+		if value := snapshotValue(field.Interface()); value != nil {
+			key.Set(reflect.ValueOf(value))
+		}
+		return nil
+	}
+	result, err := lookup.findByAttributes(ctx, attributes, captureKey)
 	if err != nil {
 		return nil, err
 	}
 	if result != nil {
-		return m.applyUpdateValues(ctx, result, values)
+		return m.applyUpdateValues(ctx, result, values, key)
 	}
 
 	// Not found, create
@@ -1387,35 +1404,32 @@ func (m *Model[T]) UpdateOrCreate(ctx context.Context, attributes map[string]any
 			return nil, err
 		}
 		// Lost the race: update the row the winner inserted instead.
-		raced, findErr := lookup.findByAttributes(ctx, attributes)
+		raced, findErr := lookup.findByAttributes(ctx, attributes, captureKey)
 		if findErr != nil {
 			return nil, findErr
 		}
 		if raced == nil {
 			return nil, err
 		}
-		return m.applyUpdateValues(ctx, raced, values)
+		return m.applyUpdateValues(ctx, raced, values, key)
 	}
 	return entity, nil
 }
 
 // applyUpdateValues writes values onto an existing entity and persists it.
-func (m *Model[T]) applyUpdateValues(ctx context.Context, entity *T, values map[string]any) (*T, error) {
+func (m *Model[T]) applyUpdateValues(ctx context.Context, entity *T, values map[string]any, key reflect.Value) (*T, error) {
 	// Values may repeat the loaded primary key, but must not redirect the write
 	// to a different row. Validate after conversion, before mutating the entity.
 	if value, supplied := values[m.modelInfo.PrimaryKey]; supplied {
-		field, ok := m.modelInfo.Columns[m.modelInfo.PrimaryKey]
-		if !ok {
-			return nil, fmt.Errorf("zorm: %w: primary key field %q not found", ErrInvalidModel, m.modelInfo.PrimaryKey)
+		candidate := reflect.New(key.Type()).Elem()
+		if original := snapshotValue(key.Interface()); original != nil {
+			candidate.Set(reflect.ValueOf(original))
 		}
-		current := reflect.ValueOf(entity).Elem().FieldByIndex(field.Index)
-		candidate := reflect.New(current.Type()).Elem()
-		candidate.Set(reflect.ValueOf(snapshotValue(current.Interface())))
 		if err := setFieldValue(candidate, value); err != nil {
 			return nil, err
 		}
-		if !fastEqual(current.Interface(), candidate.Interface()) {
-			return nil, fmt.Errorf("zorm: %w: UpdateOrCreate requires unchanged primary key %s", ErrInvalidModel, field.Column)
+		if !fastEqual(key.Interface(), candidate.Interface()) {
+			return nil, fmt.Errorf("zorm: %w: UpdateOrCreate requires unchanged primary key %s", ErrInvalidModel, m.modelInfo.PrimaryKey)
 		}
 	}
 	if err := fillStruct(entity, values); err != nil {
@@ -1430,7 +1444,7 @@ func (m *Model[T]) applyUpdateValues(ctx context.Context, entity *T, values map[
 			q.Exclude(field.Column)
 		}
 	}
-	if err := q.Update(ctx, entity); err != nil {
+	if err := q.update(ctx, entity, key); err != nil {
 		return nil, err
 	}
 	return entity, nil
@@ -1831,6 +1845,11 @@ func (m *Model[T]) validateWriteScope() error {
 //	    return model.WithTx(tx).Update(ctx, entity)
 //	})
 func (m *Model[T]) Update(ctx context.Context, entity *T) error {
+	return m.update(ctx, entity, reflect.Value{})
+}
+
+// key is set by UpdateOrCreate to preserve the looked-up identity across hooks.
+func (m *Model[T]) update(ctx context.Context, entity *T, key reflect.Value) error {
 	// A rejected builder input must not reach the database: the offending
 	// clause is dropped from the statement, so an unguarded write runs against
 	// a wider set of rows than the caller asked for.
@@ -1848,7 +1867,7 @@ func (m *Model[T]) Update(ctx context.Context, entity *T) error {
 	// Auto-tx: see Create for rationale.
 	if m.tx == nil && needsAutoTx(opUpdate, entity) {
 		return m.withAutoTx(ctx, func(txm *Model[T]) error {
-			return txm.Update(ctx, entity)
+			return txm.update(ctx, entity, key)
 		})
 	}
 	m.rememberOriginals(entity)
@@ -1921,11 +1940,14 @@ func (m *Model[T]) Update(ctx context.Context, entity *T) error {
 
 	// Scope the write to the entity and the caller's conditions.
 
-	pkField, ok := m.modelInfo.Columns[m.modelInfo.PrimaryKey]
-	if !ok {
-		return fmt.Errorf("primary key field %q not found in model %s", m.modelInfo.PrimaryKey, m.modelInfo.TableName)
+	if !key.IsValid() {
+		pkField, ok := m.modelInfo.Columns[m.modelInfo.PrimaryKey]
+		if !ok {
+			return fmt.Errorf("primary key field %q not found in model %s", m.modelInfo.PrimaryKey, m.modelInfo.TableName)
+		}
+		key = val.FieldByIndex(pkField.Index)
 	}
-	values = append(values, m.buildEntityWhereClause(&sb, fieldDatabaseValue(val.FieldByIndex(pkField.Index)))...)
+	values = append(values, m.buildEntityWhereClause(&sb, fieldDatabaseValue(key))...)
 
 	query := sb.String()
 
@@ -2697,10 +2719,7 @@ func (m *Model[T]) createManyImpl(ctx context.Context, entities []*T, skipPKScan
 	_, before := any(new(T)).(interface{ BeforeCreate(context.Context) error })
 	_, after := any(new(T)).(interface{ AfterCreate(context.Context) error })
 	if before || after || needsAutoTx(opCreate, new(T)) {
-		if m.tx != nil {
-			return m.BulkInsert(ctx, entities)
-		}
-		return m.withAutoTx(ctx, func(txm *Model[T]) error {
+		return m.createManyInTx(ctx, entities, func(txm *Model[T]) error {
 			return txm.BulkInsert(ctx, entities)
 		})
 	}
@@ -2711,7 +2730,12 @@ func (m *Model[T]) createManyImpl(ctx context.Context, entities []*T, skipPKScan
 	// column list it needs.
 	if !skipPKScan {
 		if autoPK, explicitPK, mixed := m.partitionByAutoPK(entities); mixed {
-			return m.createManyGroups(ctx, autoPK, explicitPK)
+			return m.createManyInTx(ctx, entities, func(txm *Model[T]) error {
+				if err := txm.createManyImpl(ctx, autoPK, false); err != nil {
+					return err
+				}
+				return txm.createManyImpl(ctx, explicitPK, false)
+			})
 		}
 	}
 
@@ -2721,51 +2745,18 @@ func (m *Model[T]) createManyImpl(ctx context.Context, entities []*T, skipPKScan
 	chunkSize := bulkInsertChunkSize(len(columns))
 
 	if len(entities) <= chunkSize {
-		return m.createBatch(ctx, m.tx, entities, columns, fieldsToInsert)
+		return m.createBatch(ctx, entities, columns, fieldsToInsert)
 	}
 
-	// Use a transaction for multiple chunks to ensure atomicity.
-	tx := m.tx
-	var committed bool
-	if tx == nil {
-		db := m.writeDB()
-		if db == nil {
-			return ErrNilDatabase
-		}
-		opened, err := db.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		tx = opened
-		defer func() {
-			if !committed {
-				opened.Rollback()
+	return m.createManyInTx(ctx, entities, func(txm *Model[T]) error {
+		for i := 0; i < len(entities); i += chunkSize {
+			end := min(i+chunkSize, len(entities))
+			if err := txm.createBatch(ctx, entities[i:end], columns, fieldsToInsert); err != nil {
+				return err
 			}
-		}()
-	}
-
-	// Execute in chunks. createBatch is invoked with the explicit tx so we
-	// avoid Clone() per chunk (the old code copied wheres/orderBys/etc. for
-	// no reason on this code path).
-	for i := 0; i < len(entities); i += chunkSize {
-		end := i + chunkSize
-		if end > len(entities) {
-			end = len(entities)
 		}
-		if err := m.createBatch(ctx, tx, entities[i:end], columns, fieldsToInsert); err != nil {
-			return err
-		}
-	}
-
-	// Only commit if we opened the tx ourselves.
-	if m.tx == nil {
-		if err := tx.Commit(); err != nil {
-			return err
-		}
-		committed = true
-	}
-
-	return nil
+		return nil
+	})
 }
 
 // partitionByAutoPK splits a batch by whether each entity has its
@@ -2802,47 +2793,31 @@ func (m *Model[T]) partitionByAutoPK(entities []*T) (autoPK, explicitPK []*T, mi
 	return autoPK, explicitPK, len(autoPK) > 0 && len(explicitPK) > 0
 }
 
-// createManyGroups inserts each group with its own column list, in one
-// transaction so a split batch stays all-or-nothing like an unsplit one.
-func (m *Model[T]) createManyGroups(ctx context.Context, groups ...[]*T) (err error) {
+// createManyInTx restores input IDs if an owned transaction fails after an
+// earlier insert has already assigned keys, including IDs used by create hooks.
+func (m *Model[T]) createManyInTx(ctx context.Context, entities []*T, insert func(*Model[T]) error) error {
 	if m.tx != nil {
-		for _, group := range groups {
-			if err := m.createManyImpl(ctx, group, false); err != nil {
-				return err
-			}
-		}
-		return nil
+		return insert(m)
 	}
-
-	db := m.writeDB()
-	if db == nil {
-		return ErrNilDatabase
+	pk := m.modelInfo.Columns[m.modelInfo.PrimaryKey]
+	if pk == nil {
+		return m.withAutoTx(ctx, insert)
 	}
-	sqlTx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
+	originalIDs := reflect.MakeSlice(reflect.SliceOf(pk.FieldType), len(entities), len(entities))
+	for i, entity := range entities {
+		originalIDs.Index(i).Set(reflect.ValueOf(entity).Elem().FieldByIndex(pk.Index))
 	}
-	txModel := m.WithTx(&Tx{Tx: sqlTx, ctx: ctx})
+	committed := false
 	defer func() {
-		if p := recover(); p != nil {
-			_ = sqlTx.Rollback()
-			panic(p)
-		}
-		if err != nil {
-			if rbErr := sqlTx.Rollback(); rbErr != nil {
-				err = fmt.Errorf("%w (%w: %v)", err, ErrRollbackFailed, rbErr)
+		if !committed {
+			for i, entity := range entities {
+				reflect.ValueOf(entity).Elem().FieldByIndex(pk.Index).Set(originalIDs.Index(i))
 			}
-			return
 		}
-		err = sqlTx.Commit()
 	}()
-
-	for _, group := range groups {
-		if err = txModel.createManyImpl(ctx, group, false); err != nil {
-			return err
-		}
-	}
-	return nil
+	err := m.withAutoTx(ctx, insert)
+	committed = err == nil
+	return err
 }
 
 // insertColumns determines the columns of a batch INSERT and the field metadata
@@ -2891,10 +2866,9 @@ func (m *Model[T]) insertColumns(entities []*T, skipPKScan bool) ([]string, []*F
 	return columns, fieldsToInsert
 }
 
-// createBatch performs a single batch insert query. tx, when non-nil, is the
-// active transaction to run inside; otherwise an owned transaction keeps
-// returned-row validation atomic against the model's configured writer.
-func (m *Model[T]) createBatch(ctx context.Context, tx *sql.Tx, entities []*T, columns []string, fieldsToInsert []*FieldInfo) error {
+// createBatch uses the bound transaction or opens one so returned-row
+// validation stays atomic against the model's configured writer.
+func (m *Model[T]) createBatch(ctx context.Context, entities []*T, columns []string, fieldsToInsert []*FieldInfo) error {
 	pkField, ok := m.modelInfo.Columns[m.modelInfo.PrimaryKey]
 	if !ok {
 		return fmt.Errorf("primary key field %q not found in model %s", m.modelInfo.PrimaryKey, m.modelInfo.TableName)
@@ -2930,13 +2904,10 @@ func (m *Model[T]) createBatch(ctx context.Context, tx *sql.Tx, entities []*T, c
 	}
 	*argsP = args
 
-	if tx == nil {
-		tx = m.tx
-	}
 	// Prepare cached statements before opening a transaction: preparing through
 	// the pool afterward could wait on the transaction's sole connection.
 	var stmt *sql.Stmt
-	if tx == nil && m.stmtCache != nil {
+	if m.tx == nil && m.stmtCache != nil {
 		prepared, release, err := m.prepareStmtForWrite(ctx, query)
 		if err != nil {
 			return WrapQueryError("PREPARE", query, args, err)
@@ -2945,15 +2916,15 @@ func (m *Model[T]) createBatch(ctx context.Context, tx *sql.Tx, entities []*T, c
 		stmt = prepared
 	}
 
+	// Buffer IDs until every input has a returned row and any owned
+	// transaction has committed.
+	ids := make([]reflect.Value, 0, len(entities))
 	run := func(tx *sql.Tx) error {
 		var txStmt *sql.Stmt
 		if stmt != nil {
 			txStmt = tx.StmtContext(ctx, stmt)
 			defer txStmt.Close()
 		}
-		// Buffer IDs until every input has a returned row. A failing statement
-		// or skipped row must not assign any of this batch's IDs.
-		ids := make([]reflect.Value, 0, len(entities))
 		for start := 0; start < len(entities); start += rowsPerStatement {
 			values := args[start*len(fieldsToInsert) : (start+rowsPerStatement)*len(fieldsToInsert)]
 			var rows *sql.Rows
@@ -2989,19 +2960,24 @@ func (m *Model[T]) createBatch(ctx context.Context, tx *sql.Tx, entities []*T, c
 				return fmt.Errorf("zorm: INSERT returned %d rows for %d entities", count, rowsPerStatement)
 			}
 		}
-		for i, id := range ids {
-			reflect.ValueOf(entities[i]).Elem().FieldByIndex(pkField.Index).Set(id)
-		}
 		return nil
 	}
-	if tx != nil {
-		return run(tx)
+	var err error
+	if m.tx != nil {
+		err = run(m.tx)
+	} else {
+		// Roll back if even one input has no matching RETURNING row.
+		err = m.withAutoTx(ctx, func(txm *Model[T]) error {
+			return run(txm.tx)
+		})
 	}
-	// A trigger can skip rows in one statement too. Roll back when its
-	// RETURNING rows cannot be matched to all inputs.
-	return m.withAutoTx(ctx, func(txm *Model[T]) error {
-		return run(txm.tx)
-	})
+	if err != nil {
+		return err
+	}
+	for i, id := range ids {
+		reflect.ValueOf(entities[i]).Elem().FieldByIndex(pkField.Index).Set(id)
+	}
+	return nil
 }
 
 // UpdateMany updates records matching the query with values.

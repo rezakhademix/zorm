@@ -97,6 +97,25 @@ func TestCreateMany_MixedPKBatch(t *testing.T) {
 	assertMixedBatch(t, db, rows)
 }
 
+func TestCreateMany_MixedRollbackPreservesInputIDs(t *testing.T) {
+	db := setupMixedPKDB(t)
+	if _, err := db.Exec("INSERT INTO mp_items VALUES (1, 'existing')"); err != nil {
+		t.Fatal(err)
+	}
+	rows := []*MpItem{{Name: "new"}, {ID: 1, Name: "conflict"}}
+	m := New[MpItem]().SetDB(db)
+	if err := m.CreateMany(context.Background(), rows); err == nil {
+		t.Fatalf("expected duplicate key, got %v", err)
+	}
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM mp_items").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 || rows[0].ID != 0 || rows[1].ID != 1 {
+		t.Fatalf("after rollback got %d DB rows and input IDs %d, %d", count, rows[0].ID, rows[1].ID)
+	}
+}
+
 // TestCreateMany_AllExplicitPKsUnaffected and its sibling guard the two
 // homogeneous batches, which always worked.
 func TestCreateMany_AllExplicitPKsUnaffected(t *testing.T) {
