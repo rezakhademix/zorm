@@ -1052,6 +1052,9 @@ zorm.New[User]().WhereNotIn("status", []any{"banned", "archived"}).Get(ctx)
 
 // OR conditions
 zorm.New[User]().Where("age", ">", 18).OrWhere("verified", true).Get(ctx)
+// Map/struct attributes stay together as one OR branch.
+zorm.New[User]().Where("id", 1).OrWhere(map[string]any{"name": "John", "age": 25}).Get(ctx)
+// WHERE id = $1 OR (age = $2 AND name = $3)
 zorm.New[User]().OrWhereNotIn("status", []any{"banned", "archived"}).Get(ctx)
 zorm.New[User]().OrWhereIn("id", []any{1, 2, 3}).Get(ctx)
 
@@ -2186,7 +2189,8 @@ a method cannot share a Go name, so use the
 
 Use explicit key configuration when joining through business keys instead
 of IDs. `HasOne` and `HasMany` match their configured `LocalKey`, defaulting
-to the parent's primary key. Nullable key pointers match by their values;
+to the parent's primary key. Nullable key pointers and scanner/Valuer wrappers
+such as `sql.NullInt64` match by their database values;
 in `BelongsTo`, a non-nil pointer containing zero is a present key, while nil
 represents SQL NULL. `LocalKey`, `ForeignKey`, and `OwnerKey` are database
 column names:
@@ -2276,6 +2280,11 @@ Use the exact exported field name in relation paths, such as `Posts.Author`.
 Nested paths require each intermediate model to define the corresponding
 field and relation method. `HasMany` callback limits are applied
 per parent; ordering decides the selected children.
+
+Nested `MorphTo` paths return `ErrInvalidRelation`. Load the intermediate
+entities first, then call `LoadMorph` on their own model to load that relation.
+Invalid relation configurations return relation errors; nil entities passed
+to relation loading or pivot operations return `ErrNilPointer`.
 
 ### Filtering parents with WhereHas
 
@@ -3218,7 +3227,8 @@ Order columns must belong to the model; they are included in limited projections
 so the next cursor can be read. Include the primary key and all order columns
 explicitly in a `DISTINCT` projection. `Chunk` rejects joined queries because
 multiple rows can share the same primary key. An initial offset applies only
-to the first batch. The callback can return an error to stop iteration.
+to the first batch. A positive `Limit` caps the total number of processed rows
+across all batches. The callback can return an error to stop iteration.
 
 ```go
 // Export in ordered batches and release tracking after each batch

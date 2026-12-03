@@ -206,6 +206,8 @@ func (m *Model[T]) addWhere(typ string, query any, args ...any) *Model[T] {
 			db:        m.db,
 			tx:        m.tx,
 			modelInfo: m.modelInfo,
+			tableName: m.tableName,
+			dialect:   m.dialect,
 		}
 		callback(nested)
 		// Surface validation failures raised inside the group. Without this the
@@ -236,6 +238,9 @@ func (m *Model[T]) addWhere(typ string, query any, args ...any) *Model[T] {
 
 	// 2. Handle Map
 	if conditionMap, ok := query.(map[string]any); ok {
+		if typ == "OR" {
+			return m.addWhere(typ, func(group *Model[T]) { group.addWhere("AND", conditionMap) })
+		}
 		// Sort the keys: map iteration order is randomized, so an unsorted walk
 		// emits a different (but equivalent) statement on every call, which
 		// defeats the statement cache and makes Print() unstable.
@@ -256,6 +261,9 @@ func (m *Model[T]) addWhere(typ string, query any, args ...any) *Model[T] {
 		val = val.Elem()
 	}
 	if val.Kind() == reflect.Struct {
+		if typ == "OR" {
+			return m.addWhere(typ, func(group *Model[T]) { group.addWhere("AND", query) })
+		}
 		// Performance optimization: reuse ModelInfo if the struct type matches
 		var info *ModelInfo
 		if val.Type() == m.modelInfo.Type {
@@ -504,9 +512,13 @@ func (m *Model[T]) Chunk(ctx context.Context, size int, callback func([]*T) erro
 		}
 		return nil
 	}
+	remaining := m.limit
 	for {
 		q := base.Clone()
 		q.limit = size
+		if remaining > 0 {
+			q.limit = min(size, remaining)
+		}
 		if cursor != nil {
 			q.offset = 0
 			q.Where(func(group *Model[T]) {
@@ -552,7 +564,13 @@ func (m *Model[T]) Chunk(ctx context.Context, size int, callback func([]*T) erro
 		if err := callback(results); err != nil {
 			return err
 		}
-		if len(results) < size {
+		if m.limit > 0 {
+			remaining -= len(results)
+			if remaining == 0 {
+				break
+			}
+		}
+		if len(results) < q.limit {
 			break
 		}
 	}
