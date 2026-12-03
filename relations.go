@@ -400,6 +400,9 @@ func (m *Model[T]) LoadMorph(ctx context.Context, entities []*T, relation string
 
 // loadRelations processes the With() clauses and loads data.
 func (m *Model[T]) loadRelations(ctx context.Context, results []*T) error {
+	if err := m.GetBuildErr(); err != nil {
+		return err
+	}
 	if len(m.relations) == 0 || len(results) == 0 {
 		return nil
 	}
@@ -454,14 +457,14 @@ func (m *Model[T]) loadRelations(ctx context.Context, results []*T) error {
 	}
 
 	for relName, group := range groups {
-		// Find the method on T using cached index
+		// Cached indices refer to *T's method set, including value receivers.
 		var t T
 		var methodVal reflect.Value
 
 		if idx, ok := m.modelInfo.RelationMethods[relName]; ok {
-			methodVal = reflect.ValueOf(t).Method(idx)
+			methodVal = reflect.ValueOf(&t).Method(idx)
 		} else if idx, ok := m.modelInfo.RelationMethods[relName+"Relation"]; ok {
-			methodVal = reflect.ValueOf(t).Method(idx)
+			methodVal = reflect.ValueOf(&t).Method(idx)
 		} else {
 			return WrapRelationError(relName, fmt.Sprintf("%T", t), ErrRelationNotFound)
 		}
@@ -1569,24 +1572,19 @@ func (m *Model[T]) loadRelationsDynamic(ctx context.Context, results []any, mode
 	}
 
 	for relName, group := range groups {
-		// Find method on modelType
-		// The relation might return *Related or Related.
-		// We want []*Related.
-		// relatedType is Related (struct type).
+		// The pointer method set includes both pointer and value receivers.
 		ptrType := reflect.PointerTo(modelType)
 		method, ok := ptrType.MethodByName(relName)
 		if !ok {
-			method, ok = modelType.MethodByName(relName)
-			if !ok {
-				// Try with "Relation" suffix
-				method, ok = ptrType.MethodByName(relName + "Relation")
-				if !ok {
-					method, ok = modelType.MethodByName(relName + "Relation")
-					if !ok {
-						return fmt.Errorf("relation method %s not found on %v", relName, modelType)
-					}
-				}
-			}
+			method, ok = ptrType.MethodByName(relName + "Relation")
+		}
+		if !ok {
+			return WrapRelationError(relName, modelType.Name(), ErrRelationNotFound)
+		}
+		relationType := reflect.TypeFor[Relation]()
+		if method.Type.IsVariadic() || method.Type.NumIn() != 1 ||
+			method.Type.NumOut() != 1 || !method.Type.Out(0).Implements(relationType) {
+			return WrapRelationError(relName, modelType.Name(), ErrInvalidRelation)
 		}
 
 		if len(results) == 0 {
@@ -1595,6 +1593,13 @@ func (m *Model[T]) loadRelationsDynamic(ctx context.Context, results []any, mode
 
 		res0 := reflect.ValueOf(results[0])
 		retVals := method.Func.Call([]reflect.Value{res0})
+		configValue := retVals[0]
+		if configValue.Kind() == reflect.Interface && !configValue.IsNil() {
+			configValue = configValue.Elem()
+		}
+		if (configValue.Kind() == reflect.Interface || configValue.Kind() == reflect.Pointer) && configValue.IsNil() {
+			return WrapRelationError(relName, modelType.Name(), ErrInvalidRelation)
+		}
 		relConfig := retVals[0].Interface()
 
 		if rel, ok := relConfig.(Relation); ok {
@@ -2201,15 +2206,18 @@ func (m *Model[T]) pivotParentID(entity *T, localKey string) (any, error) {
 // Attach inserts rows into the pivot table for a BelongsToMany relation.
 // pivotData: map[any]map[string]any (RelatedID -> {Column: Value})
 func (m *Model[T]) Attach(ctx context.Context, entity *T, relation string, ids []any, pivotData map[any]map[string]any) error {
+	if err := m.GetBuildErr(); err != nil {
+		return err
+	}
 	if len(ids) == 0 {
 		return nil
 	}
 
 	// 1. Get Relation Config
 	var t T
-	methodVal := reflect.ValueOf(t).MethodByName(relation)
+	methodVal := reflect.ValueOf(&t).MethodByName(relation)
 	if !methodVal.IsValid() {
-		methodVal = reflect.ValueOf(t).MethodByName(relation + "Relation")
+		methodVal = reflect.ValueOf(&t).MethodByName(relation + "Relation")
 		if !methodVal.IsValid() {
 			return fmt.Errorf("relation method %s not found", relation)
 		}
@@ -2328,11 +2336,14 @@ func (m *Model[T]) Attach(ctx context.Context, entity *T, relation string, ids [
 
 // Detach deletes rows from the pivot table.
 func (m *Model[T]) Detach(ctx context.Context, entity *T, relation string, ids []any) error {
+	if err := m.GetBuildErr(); err != nil {
+		return err
+	}
 	// 1. Get Relation Config (Same as Attach)
 	var t T
-	methodVal := reflect.ValueOf(t).MethodByName(relation)
+	methodVal := reflect.ValueOf(&t).MethodByName(relation)
 	if !methodVal.IsValid() {
-		methodVal = reflect.ValueOf(t).MethodByName(relation + "Relation")
+		methodVal = reflect.ValueOf(&t).MethodByName(relation + "Relation")
 		if !methodVal.IsValid() {
 			return fmt.Errorf("relation method %s not found", relation)
 		}
@@ -2423,6 +2434,9 @@ func (m *Model[T]) Detach(ctx context.Context, entity *T, relation string, ids [
 // concurrent writer between the read and the writes. When the model is already
 // bound to a transaction, a savepoint protects the caller's work.
 func (m *Model[T]) Sync(ctx context.Context, entity *T, relation string, ids []any, pivotData map[any]map[string]any) (err error) {
+	if err := m.GetBuildErr(); err != nil {
+		return err
+	}
 	if m.tx == nil {
 		return m.Transaction(ctx, func(tx *Tx) error {
 			return m.WithTx(tx).syncPivot(ctx, entity, relation, ids, pivotData)
@@ -2456,10 +2470,10 @@ func (m *Model[T]) Sync(ctx context.Context, entity *T, relation string, ids []a
 func (m *Model[T]) syncPivot(ctx context.Context, entity *T, relation string, ids []any, pivotData map[any]map[string]any) error {
 	// 1. Get Relation Config
 	var t T
-	methodVal := reflect.ValueOf(t).MethodByName(relation)
+	methodVal := reflect.ValueOf(&t).MethodByName(relation)
 	if !methodVal.IsValid() {
 		// Try with "Relation" suffix
-		methodVal = reflect.ValueOf(t).MethodByName(relation + "Relation")
+		methodVal = reflect.ValueOf(&t).MethodByName(relation + "Relation")
 		if !methodVal.IsValid() {
 			return fmt.Errorf("relation method %s not found", relation)
 		}

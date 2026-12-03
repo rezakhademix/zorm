@@ -2169,9 +2169,9 @@ func (u User) PostsRelation() zorm.HasMany[Post] {
 ### Relation fields and key selection
 
 Use exported pointer fields for a single related entity and exported slices
-of pointers for collections. Prefer **value receivers** for relation methods
-as shown above; eager loaders and pivot helpers discover those methods on
-the value type. A field and a method cannot share a Go name, so use the
+of pointers for collections. Both **value and pointer receivers** work for
+relation methods, including eager loaders and pivot helpers. A field and
+a method cannot share a Go name, so use the
 `Relation` suffix when the struct already has the destination field.
 
 | Relation              | Destination field  | Key configuration                                                 |
@@ -2299,7 +2299,10 @@ users, err = zorm.New[User]().WhereHas("Posts", nil).Get(ctx)
 The callback contributes WHERE predicates to an EXISTS subquery. HasOne,
 HasMany, BelongsTo and BelongsToMany honor their local, owner and pivot keys;
 MorphOne and MorphMany also constrain the morph type. Unknown or invalid
-relations fail with a build error. MorphTo and dot-separated paths are
+relations fail with a build error. Callback and builder constraints containing
+Raw SQL, JOIN, CTE, GROUP BY, HAVING, or a positive OFFSET return
+`ErrInvalidModel` rather than silently dropping those clauses.
+MorphTo and dot-separated paths are
 unsupported; nest `WhereHas` calls in callbacks or use a bound raw EXISTS
 fragment for other shapes:
 

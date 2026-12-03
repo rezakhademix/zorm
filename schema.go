@@ -386,10 +386,11 @@ func ParseModelType(typ reflect.Type) *ModelInfo {
 	// We store valid methods for quick access during scanning and relation loading
 	relationType := reflect.TypeOf((*Relation)(nil)).Elem()
 
-	// Relation methods are indexed against the value type because loadRelations
-	// calls them through reflect.ValueOf(t) on a value T.
-	for i := 0; i < typ.NumMethod(); i++ {
-		method := typ.Method(i)
+	// The pointer method set includes both pointer and value receivers.
+	// Eager loaders use the same set when invoking these cached indices.
+	ptrType := reflect.PointerTo(typ)
+	for i := 0; i < ptrType.NumMethod(); i++ {
+		method := ptrType.Method(i)
 
 		// Relation Method detection
 		// Must return 1 value that implements Relation interface
@@ -406,7 +407,6 @@ func ParseModelType(typ reflect.Type) *ModelInfo {
 	// so a value-type index silently selects a different method — a model with
 	// an accessor plus, say, a pointer-receiver AfterFind would call the hook
 	// with no context argument and panic inside reflect.
-	ptrType := reflect.PointerTo(typ)
 	for i := 0; i < ptrType.NumMethod(); i++ {
 		method := ptrType.Method(i)
 
@@ -807,6 +807,9 @@ func setFieldValue(field reflect.Value, value any) error {
 		if field.Kind() == reflect.Pointer {
 			field.Set(reflect.Zero(field.Type()))
 			return nil
+		}
+		if scanner, ok := field.Addr().Interface().(sql.Scanner); ok {
+			return scanner.Scan(nil)
 		}
 		// If field is not pointer, we can't set nil. Ignore or error?
 		// Ignore is safer for partial updates.
