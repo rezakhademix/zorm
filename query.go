@@ -937,6 +937,9 @@ func (m *Model[T]) SimplePaginate(ctx context.Context, page, perPage int) (*Pagi
 
 // WhereHas adds a WHERE EXISTS clause for a relation.
 // MorphTo is unsupported and returns a deferred ErrInvalidRelation.
+// Constraints may contain WHERE predicates, ordering, and a positive limit.
+// Raw SQL, joins, CTEs, grouping, HAVING, and offsets are rejected rather than
+// silently discarded from the correlated subquery.
 func (m *Model[T]) WhereHas(relation string, callback any) *Model[T] {
 	return m.whereHasInternal(relation, callback)
 }
@@ -1140,6 +1143,15 @@ func (m *Model[T]) applyWhereHas(retVals []reflect.Value, subQuery any, relation
 	return m
 }
 
+// validateWhereHasConstraints rejects scopes the WHERE-only extractor cannot preserve.
+func (m *Model[T]) validateWhereHasConstraints() error {
+	if m.rawQuery != "" || len(m.joins) > 0 || len(m.ctes) > 0 ||
+		len(m.groupBys) > 0 || len(m.havings) > 0 || m.offset > 0 {
+		return fmt.Errorf("zorm: %w: WhereHas constraints cannot include Raw, JOIN, CTE, GROUP BY, HAVING, or OFFSET", ErrInvalidModel)
+	}
+	return nil
+}
+
 // extractQueryConstraints safely extracts WHERE clauses and args from a query builder.
 // Returns empty slices if extraction fails.
 func extractQueryConstraints(query any) ([]string, []any, error) {
@@ -1149,6 +1161,11 @@ func extractQueryConstraints(query any) ([]string, []any, error) {
 
 	if builder, ok := query.(interface{ GetBuildErr() error }); ok {
 		if err := builder.GetBuildErr(); err != nil {
+			return nil, nil, err
+		}
+	}
+	if builder, ok := query.(interface{ validateWhereHasConstraints() error }); ok {
+		if err := builder.validateWhereHasConstraints(); err != nil {
 			return nil, nil, err
 		}
 	}

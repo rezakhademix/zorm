@@ -2026,6 +2026,10 @@ func (m *Model[T]) UpdateColumns(ctx context.Context, entity *T, columns ...stri
 			return fmt.Errorf("zorm: %w: %q", ErrColumnNotFound, column)
 		}
 	}
+	pkField, ok := m.modelInfo.Columns[m.modelInfo.PrimaryKey]
+	if !ok {
+		return fmt.Errorf("zorm: %w: primary key field %q not found in model %s", ErrInvalidModel, m.modelInfo.PrimaryKey, m.modelInfo.TableName)
+	}
 
 	// Auto-tx: see Create for rationale.
 	if m.tx == nil && needsAutoTx(opUpdate, entity) {
@@ -2073,7 +2077,7 @@ func (m *Model[T]) UpdateColumns(ctx context.Context, entity *T, columns ...stri
 
 	for _, column := range columns {
 		field, ok := m.modelInfo.Columns[column]
-		if !ok || field.IsPrimary {
+		if !ok || field.IsPrimary || m.excludedColumns[column] {
 			continue
 		}
 
@@ -2091,7 +2095,7 @@ func (m *Model[T]) UpdateColumns(ctx context.Context, entity *T, columns ...stri
 	}
 
 	if len(sets) == 0 {
-		return nil
+		return m.callAfterUpdate(ctx, entity)
 	}
 
 	// Build query
@@ -2104,7 +2108,6 @@ func (m *Model[T]) UpdateColumns(ctx context.Context, entity *T, columns ...stri
 	sb.WriteString(strings.Join(sets, ", "))
 
 	// Scope the write to the entity and the caller's conditions.
-	pkField := m.modelInfo.Columns[m.modelInfo.PrimaryKey]
 	values = append(values, m.buildEntityWhereClause(&sb, fieldDatabaseValue(val.FieldByIndex(pkField.Index)))...)
 
 	query := sb.String()
