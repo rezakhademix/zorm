@@ -109,6 +109,20 @@ func (q *ScalarQuery[T]) OrWhere(query any, args ...any) *ScalarQuery[T] {
 func (q *ScalarQuery[T]) addWhere(typ string, query any, args ...any) *ScalarQuery[T] {
 	// Handle Map
 	if conditionMap, ok := query.(map[string]any); ok {
+		if typ == "OR" {
+			nested := new(ScalarQuery[T]).addWhere("AND", conditionMap)
+			if nested.buildErr != nil {
+				q.buildErr = nested.buildErr
+				return q
+			}
+			if len(nested.wheres) > 0 {
+				var group strings.Builder
+				writeWhereConditions(&group, nested.wheres)
+				q.wheres = append(q.wheres, "OR ("+group.String()+")")
+				q.args = append(q.args, nested.args...)
+			}
+			return q
+		}
 		// Sorted for the same reason as Model.addWhere: a randomized walk emits
 		// a different statement per call.
 		for _, k := range sortedKeys(conditionMap) {

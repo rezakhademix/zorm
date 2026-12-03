@@ -3,6 +3,7 @@ package zorm
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"reflect"
@@ -44,12 +45,20 @@ func anyToKeyString(v any) string {
 		// UUID as fixed-size array (common representation)
 		return string(x[:])
 	default:
+		value := reflect.ValueOf(v)
+		if value.IsValid() && value.Kind() == reflect.Pointer && value.IsNil() {
+			return "<nil>"
+		}
+		// Match wrappers using the same scalar value database/sql binds, rather
+		// than their struct formatting or a display-oriented String method.
+		if converted, err := driver.DefaultParameterConverter.ConvertValue(v); err == nil && reflect.TypeOf(converted) != reflect.TypeOf(v) {
+			return anyToKeyString(converted)
+		}
 		// Check for fmt.Stringer interface (covers uuid.UUID and similar types)
 		if s, ok := v.(fmt.Stringer); ok {
 			return s.String()
 		}
 		// Nullable keys must match the scanned value, not its pointer address.
-		value := reflect.ValueOf(v)
 		if value.IsValid() && value.Kind() == reflect.Pointer {
 			if value.IsNil() {
 				return "<nil>"
@@ -197,6 +206,30 @@ type Relation interface {
 	RelationType() RelationType
 	NewRelated() any
 	NewModel(ctx context.Context, db *sql.DB) any
+}
+
+// callRelationConfig validates a bound method before reflection invokes it.
+// Built-in configurations are structs or non-nil pointers to structs.
+func callRelationConfig(method reflect.Value, relation, model string) (any, error) {
+	if !method.IsValid() {
+		return nil, WrapRelationError(relation, model, ErrRelationNotFound)
+	}
+	typ := method.Type()
+	if typ.IsVariadic() || typ.NumIn() != 0 || typ.NumOut() != 1 || !typ.Out(0).Implements(reflect.TypeFor[Relation]()) {
+		return nil, WrapRelationError(relation, model, ErrInvalidRelation)
+	}
+	result := method.Call(nil)[0]
+	config := result
+	if config.Kind() == reflect.Interface && !config.IsNil() {
+		config = config.Elem()
+	}
+	if config.Kind() == reflect.Pointer && !config.IsNil() {
+		config = config.Elem()
+	}
+	if config.Kind() != reflect.Struct {
+		return nil, WrapRelationError(relation, model, ErrInvalidRelation)
+	}
+	return result.Interface(), nil
 }
 
 func (HasOne[T]) RelationType() RelationType { return RelationHasOne }
@@ -403,6 +436,11 @@ func (m *Model[T]) loadRelations(ctx context.Context, results []*T) error {
 	if err := m.GetBuildErr(); err != nil {
 		return err
 	}
+	for _, entity := range results {
+		if entity == nil {
+			return ErrNilPointer
+		}
+	}
 	if len(m.relations) == 0 || len(results) == 0 {
 		return nil
 	}
@@ -469,11 +507,10 @@ func (m *Model[T]) loadRelations(ctx context.Context, results []*T) error {
 			return WrapRelationError(relName, fmt.Sprintf("%T", t), ErrRelationNotFound)
 		}
 
-		// Call the method to get the relation config
-		// ParseModel cached only methods returning exactly one Relation.
-		retVals := methodVal.Call(nil)
-
-		relConfig := retVals[0].Interface()
+		relConfig, err := callRelationConfig(methodVal, relName, m.modelInfo.Type.Name())
+		if err != nil {
+			return err
+		}
 
 		// Extract callback constraints if WithCallback was used for this relation
 		var constraints *relationConstraints
@@ -1603,9 +1640,10 @@ func (m *Model[T]) loadRelationsDynamic(ctx context.Context, results []any, mode
 		relConfig := retVals[0].Interface()
 
 		if rel, ok := relConfig.(Relation); ok {
-			// MorphTo is not dispatched by this dynamic loader.
+			// Dynamic MorphTo loading is unsupported; never report success while
+			// leaving a requested relation silently unloaded.
 			if rel.RelationType() == RelationMorphTo {
-				continue
+				return WrapRelationError(relName, modelType.Name(), fmt.Errorf("%w: nested MorphTo loading is unsupported; load it through the related model", ErrInvalidRelation))
 			}
 			info := ParseModelType(modelType)
 			for _, parent := range results {
@@ -2209,6 +2247,9 @@ func (m *Model[T]) Attach(ctx context.Context, entity *T, relation string, ids [
 	if err := m.GetBuildErr(); err != nil {
 		return err
 	}
+	if entity == nil {
+		return ErrNilPointer
+	}
 	if len(ids) == 0 {
 		return nil
 	}
@@ -2218,12 +2259,11 @@ func (m *Model[T]) Attach(ctx context.Context, entity *T, relation string, ids [
 	methodVal := reflect.ValueOf(&t).MethodByName(relation)
 	if !methodVal.IsValid() {
 		methodVal = reflect.ValueOf(&t).MethodByName(relation + "Relation")
-		if !methodVal.IsValid() {
-			return fmt.Errorf("relation method %s not found", relation)
-		}
 	}
-	retVals := methodVal.Call(nil)
-	relConfig := retVals[0].Interface()
+	relConfig, err := callRelationConfig(methodVal, relation, m.modelInfo.Type.Name())
+	if err != nil {
+		return err
+	}
 
 	// Check if it's a BelongsToMany struct
 	valConfig := reflect.ValueOf(relConfig)
@@ -2339,17 +2379,19 @@ func (m *Model[T]) Detach(ctx context.Context, entity *T, relation string, ids [
 	if err := m.GetBuildErr(); err != nil {
 		return err
 	}
+	if entity == nil {
+		return ErrNilPointer
+	}
 	// 1. Get Relation Config (Same as Attach)
 	var t T
 	methodVal := reflect.ValueOf(&t).MethodByName(relation)
 	if !methodVal.IsValid() {
 		methodVal = reflect.ValueOf(&t).MethodByName(relation + "Relation")
-		if !methodVal.IsValid() {
-			return fmt.Errorf("relation method %s not found", relation)
-		}
 	}
-	retVals := methodVal.Call(nil)
-	relConfig := retVals[0].Interface()
+	relConfig, err := callRelationConfig(methodVal, relation, m.modelInfo.Type.Name())
+	if err != nil {
+		return err
+	}
 
 	valConfig := reflect.ValueOf(relConfig)
 	if valConfig.Kind() == reflect.Ptr {
@@ -2358,7 +2400,7 @@ func (m *Model[T]) Detach(ctx context.Context, entity *T, relation string, ids [
 	if valConfig.Type().Name() != "BelongsToMany" {
 		// Strict check might fail if package name included? "zorm.BelongsToMany"
 		if !strings.Contains(valConfig.Type().String(), "BelongsToMany") {
-			return fmt.Errorf("relation %s is not BelongsToMany", relation)
+			return WrapRelationError(relation, m.modelInfo.Type.Name(), ErrInvalidRelation)
 		}
 	}
 
@@ -2437,6 +2479,9 @@ func (m *Model[T]) Sync(ctx context.Context, entity *T, relation string, ids []a
 	if err := m.GetBuildErr(); err != nil {
 		return err
 	}
+	if entity == nil {
+		return ErrNilPointer
+	}
 	if m.tx == nil {
 		return m.Transaction(ctx, func(tx *Tx) error {
 			return m.WithTx(tx).syncPivot(ctx, entity, relation, ids, pivotData)
@@ -2474,19 +2519,18 @@ func (m *Model[T]) syncPivot(ctx context.Context, entity *T, relation string, id
 	if !methodVal.IsValid() {
 		// Try with "Relation" suffix
 		methodVal = reflect.ValueOf(&t).MethodByName(relation + "Relation")
-		if !methodVal.IsValid() {
-			return fmt.Errorf("relation method %s not found", relation)
-		}
 	}
-	retVals := methodVal.Call(nil)
-	relConfig := retVals[0].Interface()
+	relConfig, err := callRelationConfig(methodVal, relation, m.modelInfo.Type.Name())
+	if err != nil {
+		return err
+	}
 
 	valConfig := reflect.ValueOf(relConfig)
 	if valConfig.Kind() == reflect.Ptr {
 		valConfig = valConfig.Elem()
 	}
 	if !strings.Contains(valConfig.Type().String(), "BelongsToMany") {
-		return fmt.Errorf("relation %s is not BelongsToMany", relation)
+		return WrapRelationError(relation, m.modelInfo.Type.Name(), ErrInvalidRelation)
 	}
 
 	pivotTable := valConfig.FieldByName("PivotTable").String()
