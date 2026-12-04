@@ -2316,6 +2316,8 @@ MorphOne and MorphMany also constrain the morph type. Unknown or invalid
 relations fail with a build error. Callback and builder constraints containing
 Raw SQL, JOIN, CTE, GROUP BY, HAVING, or a positive OFFSET return
 `ErrInvalidModel` rather than silently dropping those clauses.
+Unsupported constraint types (including maps and strings) and typed nil builders
+return `ErrInvalidRelation`. Use a callback, a compatible builder, or `nil`.
 MorphTo and dot-separated paths are
 unsupported; nest `WhereHas` calls in callbacks or use a bound raw EXISTS
 fragment for other shapes:

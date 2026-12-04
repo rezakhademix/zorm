@@ -3373,7 +3373,7 @@ func (m *Model[T]) bulkInsertGroup(ctx context.Context, entities []*T) error {
 
 	// Get database connection for preparing
 	db := m.writeDB()
-	if db == nil {
+	if m.tx == nil && db == nil {
 		return ErrNilDatabase
 	}
 

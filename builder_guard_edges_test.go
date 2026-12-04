@@ -24,9 +24,12 @@ type unsafeStructFilter struct {
 }
 
 func TestBuilderGuards_ConstraintExtractionAndStructFilters(t *testing.T) {
-	for _, input := range []any{nil, 1, emptyConstraintMethods{}, wrongConstraintMethods{}} {
+	if wheres, args, err := extractQueryConstraints(nil); err != nil || len(wheres) != 0 || len(args) != 0 {
+		t.Error("nil constraints must remain an existence-only query")
+	}
+	for _, input := range []any{1, emptyConstraintMethods{}, wrongConstraintMethods{}} {
 		wheres, args, err := extractQueryConstraints(input)
-		if err != nil || len(wheres) != 0 || len(args) != 0 {
+		if !errors.Is(err, ErrInvalidRelation) || len(wheres) != 0 || len(args) != 0 {
 			t.Errorf("invalid constraint source was accepted: %T", input)
 		}
 	}
