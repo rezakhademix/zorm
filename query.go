@@ -279,7 +279,7 @@ func (m *Model[T]) addWhere(typ string, query any, args ...any) *Model[T] {
 					return m
 				}
 				m.wheres = append(m.wheres, typ+" "+field.Column+" = ?")
-				m.args = append(m.args, fVal.Interface())
+				m.args = append(m.args, fieldDatabaseValue(fVal))
 			}
 		}
 		return m
@@ -1170,11 +1170,22 @@ func (m *Model[T]) validateWhereHasConstraints() error {
 	return nil
 }
 
-// extractQueryConstraints safely extracts WHERE clauses and args from a query builder.
-// Returns empty slices if extraction fails.
+// extractQueryConstraints extracts predicates from a compatible builder.
+// Unsupported inputs must not silently turn a filtered relation into EXISTS.
 func extractQueryConstraints(query any) ([]string, []any, error) {
 	if query == nil {
 		return nil, nil, nil
+	}
+	value := reflect.ValueOf(query)
+	if value.Kind() == reflect.Pointer && value.IsNil() {
+		return nil, nil, fmt.Errorf("zorm: %w: WhereHas requires a non-nil constraint builder", ErrInvalidRelation)
+	}
+	constraints, ok := query.(interface {
+		GetWheres() []string
+		GetArgs() []any
+	})
+	if !ok {
+		return nil, nil, fmt.Errorf("zorm: %w: unsupported WhereHas constraint type %T", ErrInvalidRelation, query)
 	}
 
 	if builder, ok := query.(interface{ GetBuildErr() error }); ok {
@@ -1188,33 +1199,7 @@ func extractQueryConstraints(query any) ([]string, []any, error) {
 		}
 	}
 
-	sqVal := reflect.ValueOf(query)
-
-	// Try to get GetWheres and GetArgs methods
-	getWheres := sqVal.MethodByName("GetWheres")
-	getArgs := sqVal.MethodByName("GetArgs")
-
-	if !getWheres.IsValid() || !getArgs.IsValid() {
-		return nil, nil, nil
-	}
-
-	// Call methods and extract results
-	wheresResult := getWheres.Call(nil)
-	argsResult := getArgs.Call(nil)
-
-	if len(wheresResult) == 0 || len(argsResult) == 0 {
-		return nil, nil, nil
-	}
-
-	// Type assert with safety checks
-	wheres, ok1 := wheresResult[0].Interface().([]string)
-	args, ok2 := argsResult[0].Interface().([]any)
-
-	if !ok1 || !ok2 {
-		return nil, nil, nil
-	}
-
-	return wheres, args, nil
+	return constraints.GetWheres(), constraints.GetArgs(), nil
 }
 
 // GetWheres returns the where clauses.

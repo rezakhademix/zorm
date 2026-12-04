@@ -516,6 +516,12 @@ func parseFields(typ reflect.Type, info *ModelInfo, indexPrefix []int) {
 			}
 		}
 
+		// A shallower, same-named field owns a duplicate column regardless of
+		// declaration order. Ignore hidden primary and version tags too.
+		if prev := info.Columns[dbCol]; prev != nil && prev.Name == field.Name && len(prev.Index) < len(indexPrefix)+1 {
+			continue
+		}
+
 		// Override model primary key if found on field
 		if isPrimary {
 			info.PrimaryKey = dbCol
@@ -554,11 +560,8 @@ func parseFields(typ reflect.Type, info *ModelInfo, indexPrefix []int) {
 			Offset:    offset,
 		}
 
-		// An outer field may shadow an embedded one that maps to the same
-		// column. The maps collapse the pair naturally (last write wins); the
-		// ordered slice has to be told, or SQL generation names the column
-		// twice — invalid on PostgreSQL. Replace in place so the slice keeps
-		// both its single entry per column and a stable position.
+		// Replace a shadowed column in place so SQL names it only once and
+		// preserves the ordered slice's stable position.
 		if prev, shadowed := info.Columns[dbCol]; shadowed {
 			// Only the surviving field's tag determines the version role.
 			if info.VersionField == prev {
@@ -574,7 +577,9 @@ func parseFields(typ reflect.Type, info *ModelInfo, indexPrefix []int) {
 			info.OrderedFields = append(info.OrderedFields, fInfo)
 		}
 
-		info.Fields[field.Name] = fInfo
+		if prev := info.Fields[field.Name]; prev == nil || len(prev.Index) >= len(fInfo.Index) {
+			info.Fields[field.Name] = fInfo
+		}
 		info.Columns[dbCol] = fInfo
 
 		if isVersion {
@@ -801,8 +806,15 @@ func fieldDatabaseValue(field reflect.Value) any {
 	if _, ok := value.(driver.Valuer); ok {
 		return value
 	}
-	if valuer, ok := field.Addr().Interface().(driver.Valuer); ok {
-		return valuer
+	if reflect.PointerTo(field.Type()).Implements(reflect.TypeFor[driver.Valuer]()) {
+		if field.CanAddr() {
+			return field.Addr().Interface()
+		}
+		// Struct predicates can be passed by value. Give their Valuer an
+		// addressable copy without changing the caller's struct.
+		copy := reflect.New(field.Type())
+		copy.Elem().Set(field)
+		return copy.Interface()
 	}
 	return value
 }
