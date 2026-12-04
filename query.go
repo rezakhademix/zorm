@@ -446,6 +446,9 @@ func (m *Model[T]) Chunk(ctx context.Context, size int, callback func([]*T) erro
 	if err := m.validateDerivedRead(); err != nil {
 		return err
 	}
+	if len(m.groupBys) > 0 || len(m.havings) > 0 {
+		return fmt.Errorf("zorm: %w: Chunk cannot apply a row cursor to GROUP BY or HAVING; use Get for grouped results", ErrInvalidModel)
+	}
 	if len(m.joins) > 0 {
 		return fmt.Errorf("zorm: %w: Chunk cannot guarantee a unique cursor for joined rows", ErrInvalidModel)
 	}
@@ -975,13 +978,13 @@ func (m *Model[T]) whereHasInternal(relation string, subQuery any) *Model[T] {
 		m.buildErr = WrapRelationError(relation, m.modelInfo.Type.Name(), ErrRelationNotFound)
 		return m
 	}
-	if methodVal.Type().NumIn() != 0 || methodVal.Type().NumOut() != 1 {
-		m.buildErr = WrapRelationError(relation, m.modelInfo.Type.Name(), ErrInvalidRelation)
+	relConfig, err := callRelationConfig(methodVal, relation, m.modelInfo.Type.Name())
+	if err != nil {
+		m.buildErr = err
 		return m
 	}
 
-	retVals := methodVal.Call(nil)
-	return m.applyWhereHas(retVals, subQuery, relation)
+	return m.applyWhereHas([]reflect.Value{reflect.ValueOf(relConfig)}, subQuery, relation)
 }
 
 func (m *Model[T]) applyWhereHas(retVals []reflect.Value, subQuery any, relation string) *Model[T] {
@@ -1019,6 +1022,8 @@ func (m *Model[T]) applyWhereHas(retVals []reflect.Value, subQuery any, relation
 	var relTable string
 	if overrider, ok := relConfig.(TableOverrider); ok {
 		relTable = overrider.GetOverrideTable()
+	} else {
+		relTable = configString("Table")
 	}
 	tableName := relatedInfo.TableName
 	if relTable != "" {

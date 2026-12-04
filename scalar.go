@@ -351,6 +351,9 @@ func (q *ScalarQuery[T]) WithTx(tx *Tx) *ScalarQuery[T] {
 		return q
 	}
 	q.tx = tx.Tx
+	if tx.db != nil {
+		q.db = tx.db
+	}
 	return q
 }
 

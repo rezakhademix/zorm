@@ -11,6 +11,7 @@ import (
 // Tx wraps sql.Tx.
 type Tx struct {
 	Tx    *sql.Tx
+	db    *sql.DB // Originating pool for dialect detection in fresh builders.
 	ctx   context.Context
 	state *transactionState
 }
@@ -113,7 +114,7 @@ func transaction(ctx context.Context, db *sql.DB, fn func(tx *Tx) error) (err er
 		return err
 	}
 
-	zTx := &Tx{Tx: tx, ctx: ctx, state: &transactionState{originals: make(map[uintptr]func(bool))}}
+	zTx := &Tx{Tx: tx, db: db, ctx: ctx, state: &transactionState{originals: make(map[uintptr]func(bool))}}
 
 	callbackReturned := false
 	defer func() {
@@ -156,6 +157,9 @@ func (m *Model[T]) WithTx(tx *Tx) *Model[T] {
 		return clone
 	}
 	clone.tx = tx.Tx
+	if tx.db != nil {
+		clone.db = tx.db
+	}
 	clone.txState = tx.state
 	clone.ctx = tx.ctx
 	return clone

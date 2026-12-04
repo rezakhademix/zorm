@@ -1260,9 +1260,10 @@ func (m *Model[T]) findByAttributes(ctx context.Context, attributes map[string]a
 // createForLookup isolates PostgreSQL constraint failures so a duplicate-key
 // retry can query the winning row without leaving the transaction aborted.
 func (m *Model[T]) createForLookup(ctx context.Context, entity *T) (retry bool, err error) {
+	insertFailed := false
 	if m.tx == nil || m.effectiveDialect() != DialectPostgres {
-		err = m.Create(ctx, entity)
-		return IsDuplicateKey(err), err
+		err = m.create(ctx, entity, &insertFailed)
+		return insertFailed && IsDuplicateKey(err) && !errors.Is(err, ErrRollbackFailed), err
 	}
 	const savepoint = "zorm_lookup_create"
 	if _, err = m.tx.ExecContext(ctx, "SAVEPOINT "+savepoint); err != nil {
@@ -1295,12 +1296,12 @@ func (m *Model[T]) createForLookup(ctx context.Context, entity *T) (retry bool, 
 		} else {
 			state.finish(false, false)
 		}
-		retry = rolledBack && releaseErr == nil && IsDuplicateKey(err) && !errors.Is(err, ErrRollbackFailed)
+		retry = insertFailed && rolledBack && releaseErr == nil && IsDuplicateKey(err) && !errors.Is(err, ErrRollbackFailed)
 		if p != nil {
 			panic(p)
 		}
 	}()
-	err = q.Create(ctx, entity)
+	err = q.create(ctx, entity, &insertFailed)
 	return false, err
 }
 
@@ -1594,7 +1595,7 @@ func (m *Model[T]) callBeforeCreate(ctx context.Context, entity *T) error {
 	if hook, ok := any(entity).(interface {
 		BeforeCreateTx(context.Context, *Tx) error
 	}); ok {
-		return hook.BeforeCreateTx(ctx, &Tx{Tx: m.tx, ctx: ctx, state: m.txState})
+		return hook.BeforeCreateTx(ctx, &Tx{Tx: m.tx, db: m.db, ctx: ctx, state: m.txState})
 	}
 	if hook, ok := any(entity).(interface {
 		BeforeCreate(context.Context) error
@@ -1609,7 +1610,7 @@ func (m *Model[T]) callAfterCreate(ctx context.Context, entity *T) error {
 	if hook, ok := any(entity).(interface {
 		AfterCreateTx(context.Context, *Tx) error
 	}); ok {
-		return hook.AfterCreateTx(ctx, &Tx{Tx: m.tx, ctx: ctx, state: m.txState})
+		return hook.AfterCreateTx(ctx, &Tx{Tx: m.tx, db: m.db, ctx: ctx, state: m.txState})
 	}
 	if hook, ok := any(entity).(interface {
 		AfterCreate(context.Context) error
@@ -1624,7 +1625,7 @@ func (m *Model[T]) callBeforeUpdate(ctx context.Context, entity *T) error {
 	if hook, ok := any(entity).(interface {
 		BeforeUpdateTx(context.Context, *Tx) error
 	}); ok {
-		return hook.BeforeUpdateTx(ctx, &Tx{Tx: m.tx, ctx: ctx, state: m.txState})
+		return hook.BeforeUpdateTx(ctx, &Tx{Tx: m.tx, db: m.db, ctx: ctx, state: m.txState})
 	}
 	if hook, ok := any(entity).(interface {
 		BeforeUpdate(context.Context) error
@@ -1639,7 +1640,7 @@ func (m *Model[T]) callAfterUpdate(ctx context.Context, entity *T) error {
 	if hook, ok := any(entity).(interface {
 		AfterUpdateTx(context.Context, *Tx) error
 	}); ok {
-		return hook.AfterUpdateTx(ctx, &Tx{Tx: m.tx, ctx: ctx, state: m.txState})
+		return hook.AfterUpdateTx(ctx, &Tx{Tx: m.tx, db: m.db, ctx: ctx, state: m.txState})
 	}
 	if hook, ok := any(entity).(interface {
 		AfterUpdate(context.Context) error
@@ -1655,7 +1656,7 @@ func (m *Model[T]) callBeforeDelete(ctx context.Context, entity *T) error {
 	if hook, ok := any(entity).(interface {
 		BeforeDeleteTx(context.Context, *Tx) error
 	}); ok {
-		return hook.BeforeDeleteTx(ctx, &Tx{Tx: m.tx, ctx: ctx, state: m.txState})
+		return hook.BeforeDeleteTx(ctx, &Tx{Tx: m.tx, db: m.db, ctx: ctx, state: m.txState})
 	}
 	if hook, ok := any(entity).(interface {
 		BeforeDelete(context.Context) error
@@ -1670,7 +1671,7 @@ func (m *Model[T]) callAfterDelete(ctx context.Context, entity *T) error {
 	if hook, ok := any(entity).(interface {
 		AfterDeleteTx(context.Context, *Tx) error
 	}); ok {
-		return hook.AfterDeleteTx(ctx, &Tx{Tx: m.tx, ctx: ctx, state: m.txState})
+		return hook.AfterDeleteTx(ctx, &Tx{Tx: m.tx, db: m.db, ctx: ctx, state: m.txState})
 	}
 	if hook, ok := any(entity).(interface {
 		AfterDelete(context.Context) error
@@ -1729,6 +1730,11 @@ func isZeroCreatedAt(v any) bool {
 //	    return model.WithTx(tx).Create(ctx, entity)
 //	})
 func (m *Model[T]) Create(ctx context.Context, entity *T) error {
+	return m.create(ctx, entity, nil)
+}
+
+// insertFailed distinguishes a failed INSERT from a hook error for lookup retries.
+func (m *Model[T]) create(ctx context.Context, entity *T, insertFailed *bool) error {
 	// A rejected builder input must not reach the database: the offending
 	// clause is dropped from the statement, so an unguarded write runs against
 	// a wider set of rows than the caller asked for.
@@ -1748,7 +1754,7 @@ func (m *Model[T]) Create(ctx context.Context, entity *T) error {
 	// transaction, open one so hook DB work rolls back atomically with the INSERT.
 	if m.tx == nil && needsAutoTx(opCreate, entity) {
 		return m.withAutoTx(ctx, func(txm *Model[T]) error {
-			return txm.Create(ctx, entity)
+			return txm.create(ctx, entity, insertFailed)
 		})
 	}
 	m.rememberOriginals(entity)
@@ -1812,6 +1818,9 @@ func (m *Model[T]) Create(ctx context.Context, entity *T) error {
 	}
 
 	if err != nil {
+		if insertFailed != nil {
+			*insertFailed = true
+		}
 		return WrapQueryError("INSERT", query, values, err)
 	}
 
