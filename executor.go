@@ -201,6 +201,10 @@ func (m *Model[T]) Get(ctx context.Context) ([]*T, error) {
 }
 
 func (m *Model[T]) get(ctx context.Context, beforeFind func([]*T) error) ([]*T, error) {
+	return m.getWithRowLimit(ctx, beforeFind, 0)
+}
+
+func (m *Model[T]) getWithRowLimit(ctx context.Context, beforeFind func([]*T) error, rowLimit int) ([]*T, error) {
 	if err := m.GetBuildErr(); err != nil {
 		return nil, err
 	}
@@ -233,7 +237,7 @@ func (m *Model[T]) get(ctx context.Context, beforeFind func([]*T) error) ([]*T, 
 	}
 	defer rows.Close()
 
-	results, err := m.scanRows(rows)
+	results, err := m.scanRowsWithLimit(rows, rowLimit)
 	if err != nil {
 		return nil, WrapQueryError("SCAN", query, args, err)
 	}
@@ -269,7 +273,8 @@ func (m *Model[T]) first(ctx context.Context, beforeFind func([]*T) error) (*T, 
 	// Clone to avoid mutating the original model's limit
 	q := m.Clone()
 	q.limit = 1
-	results, err := q.get(ctx, beforeFind)
+	// Raw queries bypass SQL LIMIT generation, so also stop scanning after one.
+	results, err := q.getWithRowLimit(ctx, beforeFind, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -668,6 +673,8 @@ func (m *Model[T]) aggregateFloat64(ctx context.Context, function, column string
 // into (int64 for SQLite integers, []byte for binary/UUID columns on some
 // drivers). Without the normalization a []byte value panics: it is not a valid
 // map key.
+// SQL NULL uses "\x00"; non-NULL keys already starting with a zero byte are
+// prefixed with one more zero byte so no real value collides with NULL.
 //
 // The key type is part of the signature deliberately. An earlier version
 // returned map[any]int64 while normalizing the keys to strings, which let code
@@ -1087,6 +1094,10 @@ func initialResultCapacity(limit int) int {
 // Automatically tracks original values for dirty checking.
 // If a tracking scope is configured, entities are registered with the scope.
 func (m *Model[T]) scanRows(rows *sql.Rows) ([]*T, error) {
+	return m.scanRowsWithLimit(rows, 0)
+}
+
+func (m *Model[T]) scanRowsWithLimit(rows *sql.Rows, rowLimit int) ([]*T, error) {
 	columns, err := rows.Columns()
 	if err != nil {
 		return nil, err
@@ -1114,6 +1125,9 @@ func (m *Model[T]) scanRows(rows *sql.Rows) ([]*T, error) {
 		m.trackOriginals(entity)
 
 		results = append(results, entity)
+		if rowLimit > 0 && len(results) >= rowLimit {
+			break
+		}
 	}
 
 	if err := rows.Err(); err != nil {

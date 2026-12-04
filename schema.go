@@ -373,13 +373,26 @@ func ParseModelType(typ reflect.Type) *ModelInfo {
 
 	// 3. Parse Fields (including embedded)
 	parseFields(typ, info, []int{})
+	// Field tags take precedence over the conventional ID, regardless of order.
+	hasTaggedPrimary := false
+	for _, field := range info.OrderedFields {
+		hasTaggedPrimary = hasTaggedPrimary || field.IsPrimary
+	}
+	if !hasCustomPrimaryKey && !hasTaggedPrimary {
+		if field, ok := info.Fields["ID"]; ok {
+			info.PrimaryKey = field.Column
+		}
+	}
 	// An explicit method overrides conventional ID fields and field tags.
 	// Keep the column metadata consistent with the key used in WHERE clauses.
 	if hasCustomPrimaryKey {
 		info.PrimaryKey = primaryKeyer.PrimaryKey()
-		for _, field := range info.OrderedFields {
-			field.IsPrimary = field.Column == info.PrimaryKey
+	}
+	for _, field := range info.OrderedFields {
+		if field.Name == "ID" && field.Column == info.PrimaryKey && !field.IsPrimary {
+			field.IsAuto = true
 		}
+		field.IsPrimary = field.Column == info.PrimaryKey
 	}
 
 	// 4. Parse Accessors (Get methods) and Relation Methods
@@ -501,12 +514,6 @@ func parseFields(typ reflect.Type, info *ModelInfo, indexPrefix []int) {
 					}
 				}
 			}
-		}
-
-		// If field name is "ID" and no tag specified, it's primary
-		if field.Name == "ID" && !isPrimary {
-			isPrimary = true
-			isAuto = true // Default ID to auto-increment
 		}
 
 		// Override model primary key if found on field
@@ -863,6 +870,13 @@ func setFieldValue(field reflect.Value, value any) error {
 		return setUintField(field, value)
 	case reflect.Float32, reflect.Float64:
 		return setFloatField(field, value)
+	}
+
+	// Go converts integers to single Unicode code points when converting to a
+	// string. Map assignments use the decimal representation instead.
+	if field.Kind() == reflect.String && val.Kind() >= reflect.Int && val.Kind() <= reflect.Uintptr {
+		field.SetString(fmt.Sprint(value))
+		return nil
 	}
 
 	// Type Conversion

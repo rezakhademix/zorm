@@ -12,10 +12,21 @@ import (
 	"strings"
 )
 
+// nonNullKeyString reserves a distinct key for SQL NULL. Escaping an existing
+// leading zero byte keeps binary keys distinct from NULL and from each other.
+func nonNullKeyString(value string) string {
+	if strings.HasPrefix(value, "\x00") {
+		return "\x00" + value
+	}
+	return value
+}
+
 // anyToKeyString converts common types to string keys efficiently.
 // Falls back to fmt.Sprintf for uncommon types.
 func anyToKeyString(v any) string {
 	switch x := v.(type) {
+	case nil:
+		return "\x00"
 	case int64:
 		return strconv.FormatInt(x, 10)
 	case int:
@@ -37,17 +48,20 @@ func anyToKeyString(v any) string {
 	case uint8:
 		return strconv.FormatUint(uint64(x), 10)
 	case string:
-		return x
+		return nonNullKeyString(x)
 	case []byte:
+		if x == nil {
+			return "\x00"
+		}
 		// Common for UUIDs stored as binary
-		return string(x)
+		return nonNullKeyString(string(x))
 	case [16]byte:
 		// UUID as fixed-size array (common representation)
-		return string(x[:])
+		return nonNullKeyString(string(x[:]))
 	default:
 		value := reflect.ValueOf(v)
 		if value.IsValid() && value.Kind() == reflect.Pointer && value.IsNil() {
-			return "<nil>"
+			return "\x00"
 		}
 		// Match wrappers using the same scalar value database/sql binds, rather
 		// than their struct formatting or a display-oriented String method.
@@ -56,16 +70,16 @@ func anyToKeyString(v any) string {
 		}
 		// Check for fmt.Stringer interface (covers uuid.UUID and similar types)
 		if s, ok := v.(fmt.Stringer); ok {
-			return s.String()
+			return nonNullKeyString(s.String())
 		}
 		// Nullable keys must match the scanned value, not its pointer address.
 		if value.IsValid() && value.Kind() == reflect.Pointer {
 			if value.IsNil() {
-				return "<nil>"
+				return "\x00"
 			}
 			return anyToKeyString(value.Elem().Interface())
 		}
-		return fmt.Sprintf("%v", v)
+		return nonNullKeyString(fmt.Sprintf("%v", v))
 	}
 }
 

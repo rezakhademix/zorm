@@ -1541,6 +1541,11 @@ The return type is `map[string]int64` for that reason; it was `map[any]int64` in
 earlier versions, and making the key type explicit turns an out-of-date lookup
 (`counts[int64(5)]`) into a compile error rather than a silent zero.
 
+SQL NULL uses the key `"\x00"`. A non-NULL string or binary value starting with
+a zero byte gets one additional leading zero byte in its key. This preserves
+separate partitions for NULL, `"<nil>"`, empty values, and binary values without
+changing ordinary string or numeric keys.
+
 `CountOver` honors JOINs, CTEs, `WHERE` and the statement cache like the other
 aggregates. Builders containing `GroupBy` or `Having` return
 `ErrGroupedAggregateRequiresGet` before SQL is executed; use selected aggregate
