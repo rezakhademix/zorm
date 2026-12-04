@@ -3237,6 +3237,9 @@ multiple rows can share the same primary key. An initial offset applies only
 to the first batch. A positive `Limit` caps the total number of processed rows
 across all batches. The callback can return an error to stop iteration.
 
+`Chunk` rejects `GROUP BY` and `HAVING` with `ErrInvalidModel` before executing
+SQL or invoking the callback. Use `Get` for grouped results.
+
 ```go
 // Export in ordered batches and release tracking after each batch
 err := zorm.New[User]().OrderBy("id", "ASC").Chunk(ctx, 500, func(users []*User) error {
