@@ -1,6 +1,7 @@
 package zorm
 
 import (
+	"bytes"
 	"context"
 	"database/sql/driver"
 	"fmt"
@@ -508,8 +509,12 @@ func (m *Model[T]) Chunk(ctx context.Context, size int, callback func([]*T) erro
 			if err != nil {
 				return err
 			}
-			if bytes, ok := value.([]byte); ok {
-				value = append([]byte(nil), bytes...)
+			if data, ok := value.([]byte); ok {
+				if data == nil {
+					value = nil
+				} else {
+					value = bytes.Clone(data)
+				}
 			}
 			cursor[i] = value
 		}
