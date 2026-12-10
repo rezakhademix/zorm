@@ -101,6 +101,7 @@ type Model[T any] struct {
 	// Query Builder State
 	columns           []string
 	wheres            []string
+	whereHasTables    []string // Child-scope names that cannot shadow the outer table.
 	args              []any
 	orderBys          []string
 	groupBys          []string
@@ -137,6 +138,10 @@ type Model[T any] struct {
 
 	// Tracking scope for batch operations with automatic cleanup
 	trackingScope *TrackingScope
+
+	// relationKeys is execution-local state, deliberately not copied by Clone.
+	// It preserves scanned matching keys while AfterFind edits returned entities.
+	relationKeys map[any]map[string]reflect.Value
 
 	// buildErr accumulates errors from query builder methods (e.g., invalid column names)
 	// that are surfaced at execution time (Get, First, Count, etc.)
@@ -295,6 +300,7 @@ func (m *Model[T]) reset() {
 	}
 
 	m.orderBys = nil
+	m.whereHasTables = nil
 	m.groupBys = nil
 	m.havings = nil
 	m.havingArgs = nil
@@ -327,6 +333,7 @@ func (m *Model[T]) reset() {
 
 	m.excludedColumns = nil
 	m.trackingScope = nil
+	m.relationKeys = nil
 	m.buildErr = nil
 	m.dialect = DialectAuto
 }
@@ -379,6 +386,9 @@ func (m *Model[T]) Clone() *Model[T] {
 	if len(m.wheres) > 0 {
 		newModel.wheres = make([]string, len(m.wheres))
 		copy(newModel.wheres, m.wheres)
+	}
+	if len(m.whereHasTables) > 0 {
+		newModel.whereHasTables = append([]string(nil), m.whereHasTables...)
 	}
 	if len(m.args) > 0 {
 		newModel.args = make([]any, len(m.args))

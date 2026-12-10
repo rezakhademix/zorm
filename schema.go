@@ -881,6 +881,22 @@ func setFieldValue(field reflect.Value, value any) error {
 		return nil
 	}
 
+	// Map values may carry nullable DTO pointers or database value wrappers.
+	// Unwrap them before scalar conversion so strings never receive addresses.
+	if _, ok := value.(driver.Valuer); ok {
+		converted, err := driver.DefaultParameterConverter.ConvertValue(value)
+		if err != nil {
+			return err
+		}
+		return setFieldValue(field, converted)
+	}
+	if val.Kind() == reflect.Pointer {
+		if val.IsNil() {
+			return setFieldValue(field, nil)
+		}
+		return setFieldValue(field, val.Elem().Interface())
+	}
+
 	// Handle sql.Scanner
 	if scanner, ok := field.Addr().Interface().(sql.Scanner); ok {
 		return scanner.Scan(value)

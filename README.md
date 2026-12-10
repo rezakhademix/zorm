@@ -1733,6 +1733,9 @@ unchanged, since retrying could not resolve it.
 
 Both the initial lookup and duplicate-key recovery read from the primary when
 a resolver is configured, so replication lag cannot decide these writes.
+Null search attributes (including typed nil pointers and null `driver.Valuer`
+values) use `IS NULL`. Map assignments unwrap pointers and database value wrappers
+before conversion, and propagate conversion errors.
 
 Use search attributes backed by a database unique constraint. `values` are
 defaults only for `FirstOrCreate`; an existing row is returned unchanged.
@@ -2012,6 +2015,8 @@ Note: in-memory mutations to Go fields are **never** rolled back regardless of v
 for eager-loaded relations and cursor results. Return an error to stop the
 read operation. Keep relation and accessor dependencies in mind when selecting
 only part of an entity.
+Relation matching uses the keys scanned from the database, so hook edits cannot
+move a loaded child to another parent. The returned entities retain those edits.
 
 ```go
 // Normalize a field after loading
@@ -2322,6 +2327,9 @@ Raw SQL, JOIN, CTE, GROUP BY, HAVING, or a positive OFFSET return
 `ErrInvalidModel` rather than silently dropping those clauses.
 Unsupported constraint types (including maps and strings) and typed nil builders
 return `ErrInvalidRelation`. Use a callback, a compatible builder, or `nil`.
+Generated parent references follow later `Table(...)` changes. If a new alias
+would shadow an existing child or pivot scope, the query returns `ErrInvalidModel`;
+set `Table(...)` before `WhereHas(...)` when using that alias.
 MorphTo and dot-separated paths are
 unsupported; nest `WhereHas` calls in callbacks or use a bound raw EXISTS
 fragment for other shapes:
@@ -3251,6 +3259,8 @@ across all batches. The callback can return an error to stop iteration.
 
 `Chunk` rejects `GROUP BY` and `HAVING` with `ErrInvalidModel` before executing
 SQL or invoking the callback. Use `Get` for grouped results.
+It also rejects `DistinctBy` (`DISTINCT ON`): filtering rows with a cursor before
+deduplication can repeat a group in later batches. Use `Get` for these results.
 
 ```go
 // Export in ordered batches and release tracking after each batch

@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -207,6 +208,10 @@ func (m *Model[T]) get(ctx context.Context, beforeFind func([]*T) error) ([]*T, 
 func (m *Model[T]) getWithRowLimit(ctx context.Context, beforeFind func([]*T) error, rowLimit int) ([]*T, error) {
 	if err := m.GetBuildErr(); err != nil {
 		return nil, err
+	}
+	if len(m.relations) > 0 {
+		m = m.Clone()
+		m.relationKeys = make(map[any]map[string]reflect.Value)
 	}
 	handle, err := checkedReadQueryer(m.queryer())
 	if err != nil {
@@ -1139,6 +1144,8 @@ func (m *Model[T]) scanRowsWithLimit(rows *sql.Rows, rowLimit int) ([]*T, error)
 			detachRawBytes(val.FieldByIndex(field.Index))
 		}
 
+		m.captureRelationKeys(entity, m.modelInfo)
+
 		// Track originals for dirty tracking (with optional scope)
 		m.trackOriginals(entity)
 
@@ -1266,7 +1273,15 @@ func (m *Model[T]) findByAttributes(ctx context.Context, attributes map[string]a
 	q := m.lookupQuery().UsePrimary()
 	// Sorted so the lookup emits a stable WHERE chain across calls.
 	for _, k := range sortedKeys(attributes) {
-		q = q.Where(k, attributes[k])
+		value, err := driver.DefaultParameterConverter.ConvertValue(attributes[k])
+		if err != nil {
+			return nil, fmt.Errorf("zorm: lookup attribute %q: %w", k, err)
+		}
+		if value == nil {
+			q = q.WhereNull(k)
+		} else {
+			q = q.Where(k, value)
+		}
 	}
 
 	q.limit = 1

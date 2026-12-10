@@ -233,6 +233,7 @@ func (m *Model[T]) addWhere(typ string, query any, args ...any) *Model[T] {
 			grouped := "(" + strings.Join(conditions, " ") + ")"
 			m.wheres = append(m.wheres, typ+" "+grouped)
 			m.args = append(m.args, nested.args...)
+			m.whereHasTables = append(m.whereHasTables, nested.whereHasTables...)
 		}
 		return m
 	}
@@ -449,6 +450,9 @@ func (m *Model[T]) Chunk(ctx context.Context, size int, callback func([]*T) erro
 	}
 	if len(m.groupBys) > 0 || len(m.havings) > 0 {
 		return fmt.Errorf("zorm: %w: Chunk cannot apply a row cursor to GROUP BY or HAVING; use Get for grouped results", ErrInvalidModel)
+	}
+	if len(m.distinctOn) > 0 {
+		return fmt.Errorf("zorm: %w: Chunk cannot apply a row cursor before DISTINCT ON; use Get for distinct groups", ErrInvalidModel)
 	}
 	if len(m.joins) > 0 {
 		return fmt.Errorf("zorm: %w: Chunk cannot guarantee a unique cursor for joined rows", ErrInvalidModel)
@@ -961,6 +965,10 @@ func (m *Model[T]) SimplePaginate(ctx context.Context, page, perPage int) (*Pagi
 	}, nil
 }
 
+// whereHasOuterReferenceMarker is resolved against the executing builder's table.
+// Nested constraint extraction resolves its own marker before embedding the SQL.
+const whereHasOuterReferenceMarker = "\x00zorm_wherehas_outer\x00"
+
 // WhereHas adds a WHERE EXISTS clause for a relation.
 // MorphTo is unsupported and returns a deferred ErrInvalidRelation.
 // Constraints may contain WHERE predicates, ordering, and a positive limit.
@@ -1066,9 +1074,10 @@ func (m *Model[T]) applyWhereHas(retVals []reflect.Value, subQuery any, relation
 	}
 	var correlation string
 	var relationArgs []any
+	scopeTables := []string{relatedReference}
 	switch rel.RelationType() {
 	case RelationHasOne, RelationHasMany:
-		correlation = relatedReference + "." + foreignKey + " = " + outerReference + "." + localKey
+		correlation = relatedReference + "." + foreignKey + " = " + whereHasOuterReferenceMarker + "." + localKey
 	case RelationBelongsTo:
 		foreignKey = configString("ForeignKey")
 		if foreignKey == "" {
@@ -1078,7 +1087,7 @@ func (m *Model[T]) applyWhereHas(retVals []reflect.Value, subQuery any, relation
 		if ownerKey == "" {
 			ownerKey = relatedInfo.PrimaryKey
 		}
-		correlation = relatedReference + "." + ownerKey + " = " + outerReference + "." + foreignKey
+		correlation = relatedReference + "." + ownerKey + " = " + whereHasOuterReferenceMarker + "." + foreignKey
 	case RelationBelongsToMany:
 		pivot := configString("PivotTable")
 		relatedKey := configString("RelatedKey")
@@ -1099,7 +1108,8 @@ func (m *Model[T]) applyWhereHas(retVals []reflect.Value, subQuery any, relation
 		for pivotAlias == outerReference || pivotAlias == relatedReference {
 			pivotAlias += "_"
 		}
-		correlation = "EXISTS (SELECT 1 FROM " + pivot + " AS " + pivotAlias + " WHERE " + pivotAlias + "." + foreignKey + " = " + outerReference + "." + localKey + " AND " + pivotAlias + "." + relatedKey + " = " + relatedReference + "." + relatedPK + ")"
+		scopeTables = append(scopeTables, pivotAlias)
+		correlation = "EXISTS (SELECT 1 FROM " + pivot + " AS " + pivotAlias + " WHERE " + pivotAlias + "." + foreignKey + " = " + whereHasOuterReferenceMarker + "." + localKey + " AND " + pivotAlias + "." + relatedKey + " = " + relatedReference + "." + relatedPK + ")"
 	case RelationMorphOne, RelationMorphMany:
 		id, kind := configString("ID"), configString("Type")
 		if err := validateColumnIdentifier(id); err != nil {
@@ -1110,7 +1120,7 @@ func (m *Model[T]) applyWhereHas(retVals []reflect.Value, subQuery any, relation
 			m.buildErr = err
 			return m
 		}
-		correlation = relatedReference + "." + id + " = " + outerReference + "." + m.modelInfo.PrimaryKey + " AND " + relatedReference + "." + kind + " = ?"
+		correlation = relatedReference + "." + id + " = " + whereHasOuterReferenceMarker + "." + m.modelInfo.PrimaryKey + " AND " + relatedReference + "." + kind + " = ?"
 		relationArgs = append(relationArgs, m.modelInfo.MorphType)
 	default:
 		m.buildErr = ErrInvalidRelation
@@ -1167,6 +1177,7 @@ func (m *Model[T]) applyWhereHas(retVals []reflect.Value, subQuery any, relation
 	m.args = append(m.args, relationArgs...)
 	sb.WriteString(")")
 	m.wheres = append(m.wheres, "AND "+sb.String())
+	m.whereHasTables = append(m.whereHasTables, scopeTables...)
 
 	return m
 }
@@ -1219,7 +1230,7 @@ func extractQueryConstraints(query any) ([]string, []any, error) {
 // GetWheres returns the where clauses.
 func (m *Model[T]) GetWheres() []string {
 	wheres, _, _ := resolveInConditions(m.wheres, m.args, m.effectiveDialect())
-	return wheres
+	return resolveWhereHasReferences(wheres, tableReference(m.TableName()))
 }
 
 // GetArgs returns the WHERE arguments, matching the clauses returned by GetWheres.
@@ -1229,7 +1240,24 @@ func (m *Model[T]) GetArgs() []any {
 }
 
 func (m *Model[T]) rawPredicates() ([]string, []any) {
-	return m.wheres, m.args
+	return resolveWhereHasReferences(m.wheres, tableReference(m.TableName())), m.args
+}
+
+func resolveWhereHasReferences(wheres []string, reference string) []string {
+	var resolved []string
+	for i, where := range wheres {
+		if !strings.Contains(where, whereHasOuterReferenceMarker) {
+			continue
+		}
+		if resolved == nil {
+			resolved = append([]string(nil), wheres...)
+		}
+		resolved[i] = strings.ReplaceAll(where, whereHasOuterReferenceMarker, reference)
+	}
+	if resolved != nil {
+		return resolved
+	}
+	return wheres
 }
 
 // GetOrderBys returns the order by clauses.
@@ -1255,6 +1283,11 @@ func (m *Model[T]) GetBuildErr() error {
 func (m *Model[T]) getBuildErrForDialect(dialect Dialect) error {
 	if m.buildErr != nil {
 		return m.buildErr
+	}
+	for _, table := range m.whereHasTables {
+		if strings.EqualFold(tableReference(m.TableName()), table) {
+			return fmt.Errorf("zorm: %w: table reference %q shadows an existing WhereHas scope; set Table before WhereHas for this alias", ErrInvalidModel, table)
+		}
 	}
 	if err := validateInConditions(m.args, dialect); err != nil {
 		return err
