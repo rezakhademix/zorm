@@ -489,6 +489,9 @@ func (m *Model[T]) Exists(ctx context.Context) (bool, error) {
 	if err := m.validateDerivedRead(); err != nil {
 		return false, err
 	}
+	if m.lockMode != "" && (len(m.groupBys) > 0 || len(m.havings) > 0) {
+		return false, fmt.Errorf("zorm: %w: Exists cannot lock GROUP BY or HAVING results", ErrInvalidModel)
+	}
 	// Clone to avoid mutating shared state (thread-safe)
 	handle, err := checkedReadQueryer(m.queryer())
 	if err != nil {
@@ -531,6 +534,10 @@ func (m *Model[T]) Exists(ctx context.Context) (bool, error) {
 	}
 	if projected {
 		sb.WriteString(") AS _exists_subquery")
+	}
+	if q.lockMode != "" {
+		sb.WriteString(" FOR ")
+		sb.WriteString(q.lockMode)
 	}
 	sb.WriteString(" LIMIT 1")
 
@@ -1255,15 +1262,17 @@ func (m *Model[T]) findByAttributes(ctx context.Context, attributes map[string]a
 		q = q.Where(k, attributes[k])
 	}
 
-	result, err := q.first(ctx, beforeFind)
-	if err == nil {
-		return result, nil
-	}
-	// Any error other than "record not found" is the caller's problem.
-	if !errors.Is(err, ErrRecordNotFound) {
+	q.limit = 1
+	results, err := q.getWithRowLimit(ctx, beforeFind, 1)
+	if err != nil {
 		return nil, err
 	}
-	return nil, nil
+	// Only an empty result means the requested row is absent. A hook or
+	// related lookup can fail with ErrRecordNotFound after a row was found.
+	if len(results) == 0 {
+		return nil, nil
+	}
+	return results[0], nil
 }
 
 // createForLookup isolates PostgreSQL constraint failures so a duplicate-key

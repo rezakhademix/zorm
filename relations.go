@@ -2252,7 +2252,7 @@ func (m *Model[T]) pivotParentID(entity *T, localKey string) (any, error) {
 
 // Attach inserts rows into the pivot table for a BelongsToMany relation.
 // pivotData: map[any]map[string]any (RelatedID -> {Column: Value})
-func (m *Model[T]) Attach(ctx context.Context, entity *T, relation string, ids []any, pivotData map[any]map[string]any) error {
+func (m *Model[T]) Attach(ctx context.Context, entity *T, relation string, ids []any, pivotData map[any]map[string]any) (err error) {
 	if err := m.GetBuildErr(); err != nil {
 		return err
 	}
@@ -2323,7 +2323,11 @@ func (m *Model[T]) Attach(ctx context.Context, entity *T, relation string, ids [
 
 	// Find all unique pivot columns
 	pivotColsMap := make(map[string]bool)
-	for _, data := range pivotData {
+	// Non-comparable IDs (such as []byte) use their database value to find
+	// metadata stored under a comparable key, e.g. string(binaryID).
+	pivotDataByKey := make(map[string]map[string]any, len(pivotData))
+	for id, data := range pivotData {
+		pivotDataByKey[anyToKeyString(id)] = data
 		for k := range data {
 			pivotColsMap[k] = true
 		}
@@ -2344,42 +2348,77 @@ func (m *Model[T]) Attach(ctx context.Context, entity *T, relation string, ids [
 	cols = append(cols, foreignKey, relatedKey)
 	cols = append(cols, extraCols...)
 
-	var sb strings.Builder
-	sb.WriteString("INSERT INTO ")
-	sb.WriteString(pivotTable)
-	sb.WriteString(" (")
-	sb.WriteString(strings.Join(cols, ", "))
-	sb.WriteString(") VALUES ")
-
-	var args []any
-	rowPlaceholders := "(" + strings.TrimSuffix(strings.Repeat("?,", len(cols)), ",") + ")"
-
-	for i, id := range ids {
-		if i > 0 {
-			sb.WriteString(", ")
-		}
-		sb.WriteString(rowPlaceholders)
-
-		// Add values
-		args = append(args, parentID, id)
-
-		// Add extra values
-		for _, col := range extraCols {
-			var val any
-			if pivotData != nil {
-				if data, ok := pivotData[id]; ok {
-					val = data[col]
-				}
-			}
-			args = append(args, val)
-		}
+	maxParams := maxInArgs
+	if m.effectiveDialect() == DialectSQLite {
+		maxParams = 32766
 	}
+	if len(cols) > maxParams {
+		return fmt.Errorf("zorm: %w: Attach column count %d exceeds parameter limit %d", ErrInvalidModel, len(cols), maxParams)
+	}
+	batchSize := maxParams / len(cols)
+	prefix := "INSERT INTO " + pivotTable + " (" + strings.Join(cols, ", ") + ") VALUES "
+	rowPlaceholders := "(" + strings.TrimSuffix(strings.Repeat("?,", len(cols)), ",") + ")"
 
 	// Pivot inserts are writes: always route to the primary.
 	if err := m.validateDatabase(true); err != nil {
 		return err
 	}
-	_, err = m.queryerForWrite().ExecContext(ctx, rebind(sb.String()), args...)
+	run := func(q *Model[T]) error {
+		for start := 0; start < len(ids); start += batchSize {
+			batch := ids[start:min(start+batchSize, len(ids))]
+			var sb strings.Builder
+			sb.WriteString(prefix)
+			args := make([]any, 0, len(batch)*len(cols))
+			for i, id := range batch {
+				if i > 0 {
+					sb.WriteString(", ")
+				}
+				sb.WriteString(rowPlaceholders)
+				args = append(args, parentID, id)
+				var data map[string]any
+				if value := reflect.ValueOf(id); !value.IsValid() || value.Comparable() {
+					data = pivotData[id]
+				} else {
+					data = pivotDataByKey[anyToKeyString(id)]
+				}
+				for _, col := range extraCols {
+					args = append(args, data[col])
+				}
+			}
+			if _, err := q.queryerForWrite().ExecContext(ctx, rebind(sb.String()), args...); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if len(ids) <= batchSize {
+		return run(m)
+	}
+	if m.tx == nil {
+		return m.withAutoTx(ctx, run)
+	}
+
+	// Keep a multi-statement Attach as atomic as the original single INSERT,
+	// without rolling back unrelated work in a caller-owned transaction.
+	const savepoint = "zorm_pivot_attach"
+	if _, err := m.tx.ExecContext(ctx, "SAVEPOINT "+savepoint); err != nil {
+		return err
+	}
+	completed := false
+	defer func() {
+		cleanupCtx := context.WithoutCancel(ctx)
+		if !completed || err != nil {
+			if _, rbErr := m.tx.ExecContext(cleanupCtx, "ROLLBACK TO SAVEPOINT "+savepoint); rbErr != nil {
+				err = errors.Join(err, fmt.Errorf("%w: %w", ErrRollbackFailed, rbErr))
+				return
+			}
+		}
+		if _, releaseErr := m.tx.ExecContext(cleanupCtx, "RELEASE SAVEPOINT "+savepoint); releaseErr != nil {
+			err = errors.Join(err, releaseErr)
+		}
+	}()
+	err = run(m)
+	completed = true
 	return err
 }
 
