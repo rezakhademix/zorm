@@ -607,6 +607,9 @@ func (m *Model[T]) morphField(val reflect.Value, name string) reflect.Value {
 
 func (m *Model[T]) loadMorphTo(ctx context.Context, results []*T, relConfig any, relName string, typeMap map[string][]string) error {
 	// 1. Get Type and ID fields from MorphTo config
+	if config, ok := relConfig.(*MorphTo[any]); ok && config != nil {
+		relConfig = *config
+	}
 	morphRel, ok := relConfig.(MorphTo[any])
 	if !ok {
 		return fmt.Errorf("relation %s: expected MorphTo[any], got %T", relName, relConfig)
@@ -634,14 +637,18 @@ func (m *Model[T]) loadMorphTo(ctx context.Context, results []*T, relConfig any,
 			continue
 		}
 
+		discriminator, err := driver.DefaultParameterConverter.ConvertValue(fieldDatabaseValue(tf))
+		if err != nil {
+			return WrapRelationError(relName, m.modelInfo.Type.Name(), err)
+		}
 		var typeValue string
-		if tf.Kind() == reflect.Ptr {
-			if tf.IsNil() {
-				continue
-			}
-			typeValue = tf.Elem().String()
-		} else {
-			typeValue = tf.String()
+		switch value := discriminator.(type) {
+		case string:
+			typeValue = value
+		case []byte:
+			typeValue = string(value)
+		default:
+			continue
 		}
 
 		if typeValue == "" {
@@ -1096,9 +1103,9 @@ func (m *Model[T]) loadBelongsTo(ctx context.Context, results []*T, relConfig an
 		val := reflect.ValueOf(res).Elem()
 
 		// Find FK field in Parent (this should be "branch_id" field on User)
-		var fieldName string
+		var fieldVal reflect.Value
 		if field, ok := m.modelInfo.Columns[foreignKey]; ok {
-			fieldName = field.Name
+			fieldVal = val.FieldByIndex(field.Index)
 		} else {
 			// Fallback to CamelCase conversion
 			parts := strings.Split(foreignKey, "_")
@@ -1111,10 +1118,9 @@ func (m *Model[T]) loadBelongsTo(ctx context.Context, results []*T, relConfig an
 					}
 				}
 			}
-			fieldName = strings.Join(parts, "")
+			fieldVal = val.FieldByName(strings.Join(parts, ""))
 		}
 
-		fieldVal := val.FieldByName(fieldName)
 		if !fieldVal.IsValid() {
 			continue
 		}
@@ -1802,9 +1808,9 @@ func (m *Model[T]) loadBelongsToDynamic(ctx context.Context, results []any, mode
 	for i, res := range results {
 		val := reflect.ValueOf(res).Elem()
 
-		var fieldName string
+		var fieldVal reflect.Value
 		if field, ok := modelInfo.Columns[foreignKey]; ok {
-			fieldName = field.Name
+			fieldVal = val.FieldByIndex(field.Index)
 		} else {
 			parts := strings.Split(foreignKey, "_")
 			for j, p := range parts {
@@ -1814,10 +1820,9 @@ func (m *Model[T]) loadBelongsToDynamic(ctx context.Context, results []any, mode
 					parts[j] = strings.ToUpper(p[:1]) + p[1:]
 				}
 			}
-			fieldName = strings.Join(parts, "")
+			fieldVal = val.FieldByName(strings.Join(parts, ""))
 		}
 
-		fieldVal := val.FieldByName(fieldName)
 		if !fieldVal.IsValid() {
 			continue
 		}
