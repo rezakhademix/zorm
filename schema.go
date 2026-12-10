@@ -1,6 +1,7 @@
 package zorm
 
 import (
+	"bytes"
 	"container/list"
 	"database/sql"
 	"database/sql/driver"
@@ -689,6 +690,36 @@ func setInt64Version(v reflect.Value, n int64) {
 
 // timeType is cached to avoid repeated reflect.TypeOf calls.
 var timeType = reflect.TypeOf(time.Time{})
+
+func isRawBytesType(typ reflect.Type) bool {
+	for typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	return typ == reflect.TypeFor[sql.RawBytes]()
+}
+
+// rawBytesFields is computed once per result set; ordinary columns need no copy.
+func rawBytesFields(fields []*FieldInfo) []*FieldInfo {
+	var result []*FieldInfo
+	for _, field := range fields {
+		if field != nil && isRawBytesType(field.FieldType) {
+			result = append(result, field)
+		}
+	}
+	return result
+}
+
+// detachRawBytes gives returned values ownership before Next or Close reuses
+// database/sql's buffer. Preserve the difference between NULL and empty bytes.
+func detachRawBytes(value reflect.Value) {
+	for value.Kind() == reflect.Pointer {
+		if value.IsNil() {
+			return
+		}
+		value = value.Elem()
+	}
+	value.SetBytes(bytes.Clone(value.Bytes()))
+}
 
 // isRelationField reports whether t represents a relation field that should be
 // excluded from database queries. Relation fields are:

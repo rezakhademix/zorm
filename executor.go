@@ -1107,6 +1107,7 @@ func (m *Model[T]) scanRowsWithLimit(rows *sql.Rows, rowLimit int) ([]*T, error)
 
 	// Prepare mapping and destination slice once
 	fields := m.mapColumns(columns)
+	byteFields := rawBytesFields(fields)
 	dest := make([]any, len(columns))
 
 	for rows.Next() {
@@ -1119,6 +1120,9 @@ func (m *Model[T]) scanRowsWithLimit(rows *sql.Rows, rowLimit int) ([]*T, error)
 
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err
+		}
+		for _, field := range byteFields {
+			detachRawBytes(val.FieldByIndex(field.Index))
 		}
 
 		// Track originals for dirty tracking (with optional scope)
@@ -1169,11 +1173,12 @@ func (m *Model[T]) Cursor(ctx context.Context) (*Cursor[T], error) {
 // Cursor provides a typed, forward-only iterator over database query results.
 // It wraps sql.Rows and maps each row into the generic model type T.
 type Cursor[T any] struct {
-	rows    *sql.Rows
-	model   *Model[T]
-	columns []string     // Cached column names
-	fields  []*FieldInfo // Cached field mapping
-	dest    []any        // Cached scan destination slice
+	rows       *sql.Rows
+	model      *Model[T]
+	columns    []string     // Cached column names
+	fields     []*FieldInfo // Cached field mapping
+	byteFields []*FieldInfo // RawBytes fields whose buffers must be detached
+	dest       []any        // Cached scan destination slice
 }
 
 // Next prepares the next result row for reading with the Scan method.
@@ -1201,6 +1206,7 @@ func (c *Cursor[T]) Scan(ctx context.Context) (*T, error) {
 		}
 		// Init cache
 		c.fields = c.model.mapColumns(c.columns)
+		c.byteFields = rawBytesFields(c.fields)
 		c.dest = make([]any, len(c.columns))
 	}
 
@@ -1212,6 +1218,9 @@ func (c *Cursor[T]) Scan(ctx context.Context) (*T, error) {
 
 	if err := c.rows.Scan(c.dest...); err != nil {
 		return nil, err
+	}
+	for _, field := range c.byteFields {
+		detachRawBytes(val.FieldByIndex(field.Index))
 	}
 
 	// Track originals for dirty tracking (with optional scope)
@@ -1483,6 +1492,7 @@ func (m *Model[T]) scanRowsDynamic(ctx context.Context, rows *sql.Rows, modelInf
 	for i, colName := range columns {
 		fields[i] = modelInfo.Columns[colName]
 	}
+	byteFields := rawBytesFields(fields)
 
 	// Pre-allocate results with reasonable capacity
 	results := make([]any, 0, 64)
@@ -1507,6 +1517,9 @@ func (m *Model[T]) scanRowsDynamic(ctx context.Context, rows *sql.Rows, modelInf
 
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err
+		}
+		for _, field := range byteFields {
+			detachRawBytes(elem.FieldByIndex(field.Index))
 		}
 
 		entity := val.Interface()
@@ -3107,6 +3120,7 @@ func (m *Model[T]) execUpdateMany(ctx context.Context, values map[string]any, fo
 // UpdateManyByKey updates multiple records by matching a lookup column to values in a map.
 // Each map key is matched against lookupColumn, and the corresponding map value
 // is set in targetColumn. Uses CASE WHEN syntax for database portability.
+// Chunked updates cannot change their lookup column; use a stable lookup key.
 //
 // Example:
 //
@@ -3178,6 +3192,11 @@ func (m *Model[T]) UpdateManyByKey(ctx context.Context, lookupColumn, targetColu
 	// Execute in single batch or chunked
 	if len(keys) <= maxEntriesPerBatch {
 		return m.updateManyByKeyBatch(ctx, lookupColumn, targetColumn, mapVal, keys)
+	}
+	lookupName := lookupColumn[strings.LastIndexByte(lookupColumn, '.')+1:]
+	targetName := targetColumn[strings.LastIndexByte(targetColumn, '.')+1:]
+	if strings.EqualFold(lookupName, targetName) {
+		return fmt.Errorf("zorm: %w: chunked UpdateManyByKey cannot change its lookup column; use a stable lookup key", ErrInvalidModel)
 	}
 	return m.updateManyByKeyChunked(ctx, lookupColumn, targetColumn, mapVal, keys, maxEntriesPerBatch)
 }

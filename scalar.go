@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 )
@@ -377,11 +378,15 @@ func (q *ScalarQuery[T]) Get(ctx context.Context) ([]T, error) {
 	defer rows.Close()
 
 	results := make([]T, 0, initialResultCapacity(q.limit))
+	copyBytes := isRawBytesType(reflect.TypeFor[T]())
 
 	for rows.Next() {
 		var val T
 		if err := rows.Scan(&val); err != nil {
 			return nil, WrapQueryError("SCAN", query, args, err)
+		}
+		if copyBytes {
+			detachRawBytes(reflect.ValueOf(&val).Elem())
 		}
 		results = append(results, val)
 	}
