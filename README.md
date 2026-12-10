@@ -2468,11 +2468,17 @@ err = zorm.New[User]().Sync(ctx, user, "Roles", selectedRoleIDs, nil)
 ```
 
 `Sync` uses pivot data for newly attached IDs; it does not update extra
-columns on associations that are kept. Keys in `pivotData` must use the same
-concrete Go type as the IDs being attached, for example `int64(3)` in both.
+columns on associations that are kept. Keys in `pivotData` match by their
+database value, so `int(3)` and `int64(3)` identify the same association.
+Multiple metadata entries that normalize to the same key return `ErrInvalidConfig`.
+For binary slice IDs, use `string(id)` as the metadata key because slices
+cannot be Go map keys. A nil binary ID uses a nil metadata key.
 `Attach` inserts associations and may report a duplicate-key error for one
 already present. An empty Attach list is a no-op; nil or empty Detach and
 Sync lists remove all associations for that parent.
+Large Attach lists are split into statements within the database parameter
+limit. All batches roll back on failure; a savepoint preserves unrelated
+work when Attach runs inside an existing transaction.
 
 ```go
 // Assign roles with consistently typed IDs and pivot-data keys
@@ -3168,6 +3174,8 @@ err := zorm.Transaction(ctx, func(tx *zorm.Tx) error {
 ```
 
 The accepted modes are `UPDATE`, `NO KEY UPDATE`, `SHARE`, and `KEY SHARE`.
+`Exists` preserves the requested row lock. Combining a locking `Exists`
+with `GroupBy` or `Having` returns `ErrInvalidModel`.
 Outside a transaction, these reads use the resolver's primary even if
 `UseReplica` was requested.
 `SKIP LOCKED` and `NOWAIT` are not accepted by `Lock`; use trusted raw SQL

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -457,6 +458,10 @@ func parseFields(typ reflect.Type, info *ModelInfo, indexPrefix []int) {
 		// Record relation fields for efficient FieldByIndex lookups during relation loading
 		if isRelationField(field.Type) {
 			currentIndex := append(indexPrefix, i)
+			visible, ok := info.Type.FieldByName(field.Name)
+			if !ok || !slices.Equal(visible.Index, currentIndex) {
+				continue
+			}
 			finalIndex := make([]int, len(currentIndex))
 			copy(finalIndex, currentIndex)
 			info.RelationFields[field.Name] = finalIndex
