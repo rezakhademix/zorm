@@ -362,6 +362,9 @@ func (m *Model[T]) trackRelatedResults(ctx context.Context, relConfig any, resul
 // finishRelatedResults applies the same baseline-before-hook order as direct
 // reads. The rows are already closed, so hooks can safely reuse the connection.
 func (m *Model[T]) finishRelatedResults(ctx context.Context, relConfig any, results []any, modelInfo *ModelInfo) error {
+	for _, entity := range results {
+		m.captureRelationKeys(entity, modelInfo)
+	}
 	m.trackRelatedResults(ctx, relConfig, results)
 	// Relation hooks need the same released connection as direct read hooks.
 	for _, entity := range results {
@@ -457,6 +460,13 @@ func (m *Model[T]) loadRelations(ctx context.Context, results []*T) error {
 	}
 	if len(m.relations) == 0 || len(results) == 0 {
 		return nil
+	}
+	if m.relationKeys == nil {
+		m = m.Clone()
+		m.relationKeys = make(map[any]map[string]reflect.Value)
+	}
+	for _, entity := range results {
+		m.captureRelationKeys(entity, m.modelInfo)
 	}
 
 	if err := m.validateDatabase(false); err != nil {
@@ -594,13 +604,41 @@ func (m *Model[T]) loadRelations(ctx context.Context, results []*T) error {
 	return nil
 }
 
+// captureRelationKeys retains detached column values only for this relation load.
+// Holding the entity pointer also prevents address reuse during nested loads.
+func (m *Model[T]) captureRelationKeys(entity any, info *ModelInfo) {
+	if m.relationKeys == nil || m.relationKeys[entity] != nil {
+		return
+	}
+	val := reflect.ValueOf(entity).Elem()
+	keys := make(map[string]reflect.Value, len(info.OrderedFields))
+	for _, field := range info.OrderedFields {
+		value := reflect.ValueOf(snapshotValue(val.FieldByIndex(field.Index).Interface()))
+		if !value.IsValid() {
+			value = reflect.Zero(field.FieldType)
+		}
+		keys[field.Column] = value
+	}
+	m.relationKeys[entity] = keys
+}
+
+func (m *Model[T]) relationField(val reflect.Value, field *FieldInfo) reflect.Value {
+	if value, ok := m.relationKeys[val.Addr().Interface()][field.Column]; ok {
+		return value
+	}
+	return val.FieldByIndex(field.Index)
+}
+
 // morphField resolves a MorphTo Type/ID identifier against a parent struct
 // value. The documented form is the DB column name (the same form MorphOne and
 // MorphMany take); a struct field name is accepted as a fallback so configs
 // written against the older behavior keep working.
 func (m *Model[T]) morphField(val reflect.Value, name string) reflect.Value {
 	if field, ok := m.modelInfo.Columns[name]; ok {
-		return val.FieldByIndex(field.Index)
+		return m.relationField(val, field)
+	}
+	if field, ok := m.modelInfo.Fields[name]; ok {
+		return m.relationField(val, field)
 	}
 	return val.FieldByName(name)
 }
@@ -731,7 +769,7 @@ func (m *Model[T]) loadMorphTo(ctx context.Context, results []*T, relConfig any,
 		pkFieldInfo := relatedInfo.Columns[relatedInfo.PrimaryKey]
 		for _, res := range relatedResults {
 			val := reflect.ValueOf(res).Elem()
-			resID := anyToKeyString(fieldDatabaseValue(val.FieldByIndex(pkFieldInfo.Index)))
+			resID := anyToKeyString(fieldDatabaseValue(m.relationField(val, pkFieldInfo)))
 
 			// Find parents
 			if indices, ok := parentMap[typeName][resID]; ok {
@@ -778,7 +816,7 @@ func (m *Model[T]) loadHasMany(ctx context.Context, results []*T, relConfig any,
 	for i, res := range results {
 		val := reflect.ValueOf(res).Elem()
 		if hasPKField {
-			fVal := val.FieldByIndex(pkFieldInfo.Index)
+			fVal := m.relationField(val, pkFieldInfo)
 			if fVal.Kind() == reflect.Pointer {
 				if fVal.IsNil() {
 					ids[i] = nil
@@ -835,7 +873,7 @@ func (m *Model[T]) loadHasMany(ctx context.Context, results []*T, relConfig any,
 
 	for _, res := range relatedResults {
 		val := reflect.ValueOf(res).Elem()
-		fkKey := anyToKeyString(fieldDatabaseValue(val.FieldByIndex(fkFieldInfo.Index)))
+		fkKey := anyToKeyString(fieldDatabaseValue(m.relationField(val, fkFieldInfo)))
 		relatedMap[fkKey] = append(relatedMap[fkKey], reflect.ValueOf(res))
 	}
 
@@ -927,7 +965,7 @@ func (m *Model[T]) loadBelongsToMany(ctx context.Context, results []*T, relConfi
 
 	for i, res := range results {
 		val := reflect.ValueOf(res).Elem()
-		ids[i] = fieldDatabaseValue(val.FieldByIndex(keyField.Index))
+		ids[i] = fieldDatabaseValue(m.relationField(val, keyField))
 	}
 
 	// Default keys
@@ -1045,14 +1083,14 @@ func (m *Model[T]) loadBelongsToMany(ctx context.Context, results []*T, relConfi
 	}
 	for _, res := range relatedResults {
 		val := reflect.ValueOf(res).Elem()
-		rID := fieldDatabaseValue(val.FieldByIndex(joinKeyFieldInfo.Index))
+		rID := fieldDatabaseValue(m.relationField(val, joinKeyFieldInfo))
 		rKey := anyToKeyString(rID)
 		relatedIdxMap[rKey] = reflect.ValueOf(res)
 	}
 
 	relatedOrder := make(map[string]int, len(relatedResults))
 	for i, res := range relatedResults {
-		value := fieldDatabaseValue(reflect.ValueOf(res).Elem().FieldByIndex(joinKeyFieldInfo.Index))
+		value := fieldDatabaseValue(m.relationField(reflect.ValueOf(res).Elem(), joinKeyFieldInfo))
 		relatedOrder[anyToKeyString(value)] = i
 	}
 
@@ -1076,8 +1114,8 @@ func (m *Model[T]) loadBelongsToMany(ctx context.Context, results []*T, relConfi
 		if constraints != nil {
 			if len(constraints.orderBys) > 0 {
 				sort.SliceStable(children, func(i, j int) bool {
-					left := fieldDatabaseValue(children[i].Elem().FieldByIndex(joinKeyFieldInfo.Index))
-					right := fieldDatabaseValue(children[j].Elem().FieldByIndex(joinKeyFieldInfo.Index))
+					left := fieldDatabaseValue(m.relationField(children[i].Elem(), joinKeyFieldInfo))
+					right := fieldDatabaseValue(m.relationField(children[j].Elem(), joinKeyFieldInfo))
 					return relatedOrder[anyToKeyString(left)] < relatedOrder[anyToKeyString(right)]
 				})
 			}
@@ -1120,7 +1158,7 @@ func (m *Model[T]) loadBelongsTo(ctx context.Context, results []*T, relConfig an
 		// Find FK field in Parent (this should be "branch_id" field on User)
 		var fieldVal reflect.Value
 		if field, ok := m.modelInfo.Columns[foreignKey]; ok {
-			fieldVal = val.FieldByIndex(field.Index)
+			fieldVal = m.relationField(val, field)
 		} else {
 			// Fallback to CamelCase conversion
 			parts := strings.Split(foreignKey, "_")
@@ -1215,7 +1253,7 @@ func (m *Model[T]) loadBelongsTo(ctx context.Context, results []*T, relConfig an
 		val := reflect.ValueOf(res).Elem()
 		var resPK any
 		if hasOwnerKeyField {
-			resPK = fieldDatabaseValue(val.FieldByIndex(ownerKeyFieldInfo.Index))
+			resPK = fieldDatabaseValue(m.relationField(val, ownerKeyFieldInfo))
 		} else {
 			resPK = fieldDatabaseValue(val.FieldByName("ID"))
 		}
@@ -1439,7 +1477,7 @@ func (m *Model[T]) loadMorphOneOrMany(ctx context.Context, results []*T, relConf
 	for i, res := range results {
 		val := reflect.ValueOf(res).Elem()
 		if hasPKField {
-			fVal := val.FieldByIndex(pkFieldInfo.Index)
+			fVal := m.relationField(val, pkFieldInfo)
 			if fVal.Kind() == reflect.Pointer {
 				if fVal.IsNil() {
 					ids[i] = nil
@@ -1552,7 +1590,7 @@ func (m *Model[T]) loadMorphOneOrMany(ctx context.Context, results []*T, relConf
 		val := reflect.ValueOf(res).Elem()
 		if field, ok := relatedInfo.Columns[idColumn]; ok {
 			// Use FieldByIndex for access instead of FieldByName O(n)
-			fkKey := anyToKeyString(fieldDatabaseValue(val.FieldByIndex(field.Index)))
+			fkKey := anyToKeyString(fieldDatabaseValue(m.relationField(val, field)))
 			relatedMap[fkKey] = append(relatedMap[fkKey], reflect.ValueOf(res))
 		}
 	}
@@ -1584,6 +1622,7 @@ func isZero(v any) bool {
 // loadNestedRelations rebases callback paths for the next relation level.
 func (m *Model[T]) loadNestedRelations(ctx context.Context, results []any, modelType reflect.Type, relations []string, root string) error {
 	nested := m.Clone()
+	nested.relationKeys = m.relationKeys
 	nested.relationCallbacks = make(map[string]any)
 	for path, callback := range m.relationCallbacks {
 		if child, ok := strings.CutPrefix(path, root+"."); ok {
@@ -1733,7 +1772,7 @@ func (m *Model[T]) loadHasManyDynamic(ctx context.Context, results []any, modelT
 		val := reflect.ValueOf(res).Elem()
 		if field, ok := modelInfo.Columns[pkField]; ok {
 			// Use FieldByIndex for access instead of FieldByName O(n)
-			ids[i] = fieldDatabaseValue(val.FieldByIndex(field.Index))
+			ids[i] = fieldDatabaseValue(m.relationField(val, field))
 		} else {
 			ids[i] = fieldDatabaseValue(val.FieldByName("ID"))
 		}
@@ -1778,7 +1817,7 @@ func (m *Model[T]) loadHasManyDynamic(ctx context.Context, results []any, modelT
 		val := reflect.ValueOf(res).Elem()
 		if field, ok := relatedInfo.Columns[foreignKey]; ok {
 			// Use FieldByIndex for access instead of FieldByName O(n)
-			fkKey := anyToKeyString(fieldDatabaseValue(val.FieldByIndex(field.Index)))
+			fkKey := anyToKeyString(fieldDatabaseValue(m.relationField(val, field)))
 			relatedMap[fkKey] = append(relatedMap[fkKey], reflect.ValueOf(res))
 		}
 	}
@@ -1821,7 +1860,7 @@ func (m *Model[T]) loadBelongsToDynamic(ctx context.Context, results []any, mode
 
 		var fieldVal reflect.Value
 		if field, ok := modelInfo.Columns[foreignKey]; ok {
-			fieldVal = val.FieldByIndex(field.Index)
+			fieldVal = m.relationField(val, field)
 		} else {
 			parts := strings.Split(foreignKey, "_")
 			for j, p := range parts {
@@ -1907,7 +1946,7 @@ func (m *Model[T]) loadBelongsToDynamic(ctx context.Context, results []any, mode
 		val := reflect.ValueOf(res).Elem()
 		var resPK any
 		if hasOwnerKeyField {
-			resPK = fieldDatabaseValue(val.FieldByIndex(ownerKeyFieldInfo.Index))
+			resPK = fieldDatabaseValue(m.relationField(val, ownerKeyFieldInfo))
 		} else {
 			resPK = fieldDatabaseValue(val.FieldByName("ID"))
 		}
@@ -1966,7 +2005,7 @@ func (m *Model[T]) loadBelongsToManyDynamic(ctx context.Context, results []any, 
 
 	for i, res := range results {
 		val := reflect.ValueOf(res).Elem()
-		ids[i] = fieldDatabaseValue(val.FieldByIndex(keyField.Index))
+		ids[i] = fieldDatabaseValue(m.relationField(val, keyField))
 	}
 
 	if foreignKey == "" {
@@ -2075,14 +2114,14 @@ func (m *Model[T]) loadBelongsToManyDynamic(ctx context.Context, results []any, 
 	}
 	for _, res := range relatedResults {
 		val := reflect.ValueOf(res).Elem()
-		rID := fieldDatabaseValue(val.FieldByIndex(joinKeyFieldInfo.Index))
+		rID := fieldDatabaseValue(m.relationField(val, joinKeyFieldInfo))
 		rKey := anyToKeyString(rID)
 		relatedIdxMap[rKey] = reflect.ValueOf(res)
 	}
 
 	relatedOrder := make(map[string]int, len(relatedResults))
 	for i, res := range relatedResults {
-		value := fieldDatabaseValue(reflect.ValueOf(res).Elem().FieldByIndex(joinKeyFieldInfo.Index))
+		value := fieldDatabaseValue(m.relationField(reflect.ValueOf(res).Elem(), joinKeyFieldInfo))
 		relatedOrder[anyToKeyString(value)] = i
 	}
 
@@ -2106,8 +2145,8 @@ func (m *Model[T]) loadBelongsToManyDynamic(ctx context.Context, results []any, 
 		if constraints != nil {
 			if len(constraints.orderBys) > 0 {
 				sort.SliceStable(children, func(i, j int) bool {
-					left := fieldDatabaseValue(children[i].Elem().FieldByIndex(joinKeyFieldInfo.Index))
-					right := fieldDatabaseValue(children[j].Elem().FieldByIndex(joinKeyFieldInfo.Index))
+					left := fieldDatabaseValue(m.relationField(children[i].Elem(), joinKeyFieldInfo))
+					right := fieldDatabaseValue(m.relationField(children[j].Elem(), joinKeyFieldInfo))
 					return relatedOrder[anyToKeyString(left)] < relatedOrder[anyToKeyString(right)]
 				})
 			}
@@ -2136,7 +2175,7 @@ func (m *Model[T]) loadMorphOneOrManyDynamic(ctx context.Context, results []any,
 	for i, res := range results {
 		val := reflect.ValueOf(res).Elem()
 		if field, ok := modelInfo.Columns[pkField]; ok {
-			ids[i] = fieldDatabaseValue(val.FieldByIndex(field.Index))
+			ids[i] = fieldDatabaseValue(m.relationField(val, field))
 		} else {
 			ids[i] = fieldDatabaseValue(val.FieldByName("ID"))
 		}
@@ -2216,7 +2255,7 @@ func (m *Model[T]) loadMorphOneOrManyDynamic(ctx context.Context, results []any,
 	for _, res := range relatedResults {
 		val := reflect.ValueOf(res).Elem()
 		if field, ok := relatedInfo.Columns[idColumn]; ok {
-			fkKey := anyToKeyString(fieldDatabaseValue(val.FieldByIndex(field.Index)))
+			fkKey := anyToKeyString(fieldDatabaseValue(m.relationField(val, field)))
 			relatedMap[fkKey] = append(relatedMap[fkKey], reflect.ValueOf(res))
 		}
 	}
