@@ -33,6 +33,93 @@ const (
 // instead of generating an invalid query.
 const maxInArgs = 65535
 
+// IN predicates retain their input until rendering, because SetDB, WithTx,
+// or the global connection can change the dialect after a predicate is added.
+const inConditionMarker = "\x00zorm_in\x00"
+
+type inCondition struct {
+	column   string
+	values   []any
+	negate   bool
+	compiled [2]compiledInCondition
+}
+
+type compiledInCondition struct {
+	once     sync.Once
+	fragment string
+	args     []any
+	err      error
+}
+
+func (c *inCondition) compile(dialect Dialect) (string, []any, error) {
+	index := 0
+	if dialect == DialectPostgres {
+		index = 1
+	}
+	compiled := &c.compiled[index]
+	// Clones share immutable predicate inputs and may render concurrently.
+	compiled.once.Do(func() {
+		compiled.fragment, compiled.args, compiled.err = buildInClauseWithOperator(c.column, c.values, dialect, c.negate)
+	})
+	return compiled.fragment, compiled.args, compiled.err
+}
+
+func newInCondition(column string, values []any, negate bool, dialect Dialect) (*inCondition, error) {
+	condition := &inCondition{column: column, values: append([]any(nil), values...), negate: negate}
+	return condition, condition.validate(dialect)
+}
+
+func (c *inCondition) validate(dialect Dialect) error {
+	if len(c.values) <= maxInArgs {
+		return nil
+	}
+	_, _, err := c.compile(dialect)
+	return err
+}
+
+func validateInConditions(args []any, dialect Dialect) error {
+	for _, arg := range args {
+		if condition, ok := arg.(*inCondition); ok {
+			if err := condition.validate(dialect); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func resolveInConditions(wheres []string, args []any, dialect Dialect) ([]string, []any, error) {
+	var resolvedWheres []string
+	var resolvedArgs []any
+	clause := 0
+	for i, arg := range args {
+		condition, ok := arg.(*inCondition)
+		if !ok {
+			if resolvedWheres != nil {
+				resolvedArgs = append(resolvedArgs, arg)
+			}
+			continue
+		}
+		if resolvedWheres == nil {
+			resolvedWheres = append([]string(nil), wheres...)
+			resolvedArgs = append(make([]any, 0, len(args)), args[:i]...)
+		}
+		fragment, values, err := condition.compile(dialect)
+		if err != nil {
+			return nil, nil, err
+		}
+		for !strings.Contains(resolvedWheres[clause], inConditionMarker) {
+			clause++
+		}
+		resolvedWheres[clause] = strings.Replace(resolvedWheres[clause], inConditionMarker, fragment, 1)
+		resolvedArgs = append(resolvedArgs, values...)
+	}
+	if resolvedWheres == nil {
+		return wheres, args, nil
+	}
+	return resolvedWheres, resolvedArgs, nil
+}
+
 // globalDialect is the package-wide dialect override. Zero (DialectAuto)
 // means "detect from the configured *sql.DB".
 var globalDialect atomic.Uint32

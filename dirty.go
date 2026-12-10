@@ -151,6 +151,7 @@ func fastEqual(a, b any) bool {
 type entityRef interface {
 	// matches reports whether this reference still points at entity.
 	matches(entity any) bool
+	copyOriginals(entity any, scope *TrackingScope, tx *sql.Tx, state *transactionState)
 }
 
 // weakRef is the entityRef implementation. It is generic so weak.Pointer can
@@ -163,6 +164,54 @@ type weakRef[T any] struct {
 func (w weakRef[T]) matches(entity any) bool {
 	e, ok := entity.(*T)
 	return ok && w.p.Value() == e
+}
+
+// copyOriginals preserves the pre-hook baseline when a loader copies a child
+// into a value relation. Tracking the copied value afresh would hide hook edits.
+func (w weakRef[T]) copyOriginals(entity any, scope *TrackingScope, tx *sql.Tx, state *transactionState) {
+	source := w.p.Value()
+	destination, ok := entity.(*T)
+	if source == nil || !ok {
+		return
+	}
+	tracker := globalTracker.Load()
+	originals, tracked := tracker.LoadForTransaction(getEntityKey(source), source, tx)
+	if !tracked {
+		return
+	}
+	rememberEntityOriginals(destination, ParseModel[T](), tx, state)
+	key := getEntityKey(destination)
+	ref := weakRef[T]{p: weak.Make(destination)}
+	tracker.Store(key, originals, ref)
+	if scope != nil {
+		scope.track(key, ref)
+	}
+	if tx != nil && (state == nil || state.callerOwned) {
+		tracker.BindTransaction(key, destination, tx)
+	}
+}
+
+// copyValueRelationOriginals also handles inline relations nested in a copied
+// child. Pointers and slices keep their existing addresses when the child moves.
+func copyValueRelationOriginals(source, destination reflect.Value, scope *TrackingScope, tx *sql.Tx, state *transactionState) {
+	entity := source.Addr().Interface()
+	tracker := globalTracker.Load()
+	shard := tracker.getShard(source.Addr().Pointer())
+	shard.mu.Lock()
+	var ref entityRef
+	if entry := shard.items[source.Addr().Pointer()]; entry != nil && entry.ref != nil && entry.ref.matches(entity) {
+		ref = entry.ref
+	}
+	shard.mu.Unlock()
+	if ref != nil {
+		ref.copyOriginals(destination.Addr().Interface(), scope, tx, state)
+	}
+	for i := 0; i < source.NumField(); i++ {
+		field := source.Field(i)
+		if field.Kind() == reflect.Struct && field.CanInterface() && field.Type() != timeType {
+			copyValueRelationOriginals(field, destination.Field(i), scope, tx, state)
+		}
+	}
 }
 
 // trackerEntry represents a single entity's tracking data in the LRU cache.
@@ -542,20 +591,24 @@ func trackOriginalsWithScope[T any](entity *T, modelInfo *ModelInfo, scope *Trac
 // rememberOriginals records rollback metadata before a transaction changes an
 // entity's baseline. User edits remain pending; only the managed version is reset.
 func (m *Model[T]) rememberOriginals(entity *T) {
-	if m.txState == nil {
+	rememberEntityOriginals(entity, m.modelInfo, m.tx, m.txState)
+}
+
+func rememberEntityOriginals[T any](entity *T, modelInfo *ModelInfo, tx *sql.Tx, state *transactionState) {
+	if state == nil {
 		return
 	}
 	key := getEntityKey(entity)
-	originals, originalTx, tracked := globalTracker.Load().loadTransactionBaseline(key, entity, m.tx)
+	originals, originalTx, tracked := globalTracker.Load().loadTransactionBaseline(key, entity, tx)
 	ref := weakRef[T]{p: weak.Make(entity)}
-	m.txState.remember(key, func(rolledBack bool) {
+	state.remember(key, func(rolledBack bool) {
 		if !rolledBack || !tracked {
 			ClearOriginals(entity)
 			return
 		}
 		globalTracker.Load().Store(key, originals, ref)
 		globalTracker.Load().BindTransaction(key, entity, originalTx)
-		if field := m.modelInfo.VersionField; field != nil {
+		if field := modelInfo.VersionField; field != nil {
 			if version, ok := originals[field.Column]; ok {
 				reflect.ValueOf(entity).Elem().FieldByIndex(field.Index).Set(reflect.ValueOf(version))
 			}
