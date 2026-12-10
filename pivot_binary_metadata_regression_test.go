@@ -36,7 +36,7 @@ func TestPivotBinaryMetadata_AttachAndSync(t *testing.T) {
 				{"nil metadata", []byte("key"), nil, "", false},
 				{"empty metadata", []byte("key"), map[any]map[string]any{}, "", false},
 				{"comparable key", int64(7), map[any]map[string]any{int64(7): {"label": "exact"}}, "exact", true},
-				{"different comparable type", int64(7), map[any]map[string]any{int32(7): {"label": "other"}}, "", false},
+				{"different comparable type", int64(7), map[any]map[string]any{int32(7): {"label": "mixed"}}, "mixed", true},
 			} {
 				t.Run(operation+"/"+mode+"/"+tc.name, func(t *testing.T) {
 					defer func() {

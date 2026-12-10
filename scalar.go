@@ -222,13 +222,13 @@ func (q *ScalarQuery[T]) WhereIn(column string, values []any) *ScalarQuery[T] {
 		q.buildErr = fmt.Errorf("zorm: ScalarQuery.WhereIn: invalid column %q: %w", column, err)
 		return q
 	}
-	frag, outArgs, err := buildInClause(column, values, q.effectiveDialect())
+	condition, err := newInCondition(column, values, false, q.effectiveDialect())
 	if err != nil {
 		q.buildErr = fmt.Errorf("zorm: ScalarQuery.WhereIn: %w", err)
 		return q
 	}
-	q.wheres = append(q.wheres, "AND "+frag)
-	q.args = append(q.args, outArgs...)
+	q.wheres = append(q.wheres, "AND "+inConditionMarker)
+	q.args = append(q.args, condition)
 	return q
 }
 
@@ -238,13 +238,13 @@ func (q *ScalarQuery[T]) WhereNotIn(column string, values []any) *ScalarQuery[T]
 		q.buildErr = fmt.Errorf("zorm: ScalarQuery.WhereNotIn: invalid column %q: %w", column, err)
 		return q
 	}
-	frag, outArgs, err := buildNotInClause(column, values, q.effectiveDialect())
+	condition, err := newInCondition(column, values, true, q.effectiveDialect())
 	if err != nil {
 		q.buildErr = fmt.Errorf("zorm: ScalarQuery.WhereNotIn: %w", err)
 		return q
 	}
-	q.wheres = append(q.wheres, "AND "+frag)
-	q.args = append(q.args, outArgs...)
+	q.wheres = append(q.wheres, "AND "+inConditionMarker)
+	q.args = append(q.args, condition)
 	return q
 }
 
@@ -360,8 +360,8 @@ func (q *ScalarQuery[T]) WithTx(tx *Tx) *ScalarQuery[T] {
 
 // Get executes the query and returns all matching values.
 func (q *ScalarQuery[T]) Get(ctx context.Context) ([]T, error) {
-	if q.buildErr != nil {
-		return nil, q.buildErr
+	if err := q.getBuildErr(); err != nil {
+		return nil, err
 	}
 	handle, err := checkedReadQueryer(q.queryer())
 	if err != nil {
@@ -420,8 +420,8 @@ func (q *ScalarQuery[T]) First(ctx context.Context) (T, error) {
 // Distinct projections are counted through a subquery.
 // GroupBy and Having require selected aggregate expressions and Get instead.
 func (q *ScalarQuery[T]) Count(ctx context.Context) (int64, error) {
-	if q.buildErr != nil {
-		return 0, q.buildErr
+	if err := q.getBuildErr(); err != nil {
+		return 0, err
 	}
 	handle, err := checkedReadQueryer(q.queryer())
 	if err != nil {
@@ -517,7 +517,8 @@ func (q *ScalarQuery[T]) buildQuery() string {
 func (q *ScalarQuery[T]) buildWhereClause(sb *strings.Builder) {
 	if len(q.wheres) > 0 {
 		sb.WriteString(" WHERE ")
-		writeWhereConditions(sb, q.wheres)
+		wheres, _, _ := resolveInConditions(q.wheres, q.args, q.effectiveDialect())
+		writeWhereConditions(sb, wheres)
 	}
 }
 
@@ -590,7 +591,15 @@ func (q *ScalarQuery[T]) Print() (string, []any) {
 
 // queryArgs assembles SELECT arguments in SQL order: WHERE, then HAVING.
 func (q *ScalarQuery[T]) queryArgs() []any {
-	args := make([]any, 0, len(q.args)+len(q.havingArgs))
-	args = append(args, q.args...)
+	_, whereArgs, _ := resolveInConditions(q.wheres, q.args, q.effectiveDialect())
+	args := make([]any, 0, len(whereArgs)+len(q.havingArgs))
+	args = append(args, whereArgs...)
 	return append(args, q.havingArgs...)
+}
+
+func (q *ScalarQuery[T]) getBuildErr() error {
+	if q.buildErr != nil {
+		return q.buildErr
+	}
+	return validateInConditions(q.args, q.effectiveDialect())
 }

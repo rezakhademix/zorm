@@ -2468,8 +2468,9 @@ err = zorm.New[User]().Sync(ctx, user, "Roles", selectedRoleIDs, nil)
 ```
 
 `Sync` uses pivot data for newly attached IDs; it does not update extra
-columns on associations that are kept. Keys in `pivotData` must use the same
-concrete Go type as the IDs being attached, for example `int64(3)` in both.
+columns on associations that are kept. Keys in `pivotData` match by their
+database value, so `int(3)` and `int64(3)` identify the same association.
+Multiple metadata entries that normalize to the same key return `ErrInvalidConfig`.
 For binary slice IDs, use `string(id)` as the metadata key because slices
 cannot be Go map keys. A nil binary ID uses a nil metadata key.
 `Attach` inserts associations and may report a duplicate-key error for one

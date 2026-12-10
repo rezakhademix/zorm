@@ -592,13 +592,13 @@ func (m *Model[T]) WhereIn(column string, args []any) *Model[T] {
 		m.buildErr = fmt.Errorf("zorm: WhereIn: invalid column %q: %w", column, err)
 		return m
 	}
-	frag, outArgs, err := buildInClause(column, args, m.effectiveDialect())
+	condition, err := newInCondition(column, args, false, m.effectiveDialect())
 	if err != nil {
 		m.buildErr = fmt.Errorf("zorm: WhereIn: %w", err)
 		return m
 	}
-	m.wheres = append(m.wheres, "AND "+frag)
-	m.args = append(m.args, outArgs...)
+	m.wheres = append(m.wheres, "AND "+inConditionMarker)
+	m.args = append(m.args, condition)
 	return m
 }
 
@@ -613,13 +613,13 @@ func (m *Model[T]) OrWhereIn(column string, args []any) *Model[T] {
 		m.buildErr = fmt.Errorf("zorm: OrWhereIn: invalid column %q: %w", column, err)
 		return m
 	}
-	frag, outArgs, err := buildInClause(column, args, m.effectiveDialect())
+	condition, err := newInCondition(column, args, false, m.effectiveDialect())
 	if err != nil {
 		m.buildErr = fmt.Errorf("zorm: OrWhereIn: %w", err)
 		return m
 	}
-	m.wheres = append(m.wheres, "OR "+frag)
-	m.args = append(m.args, outArgs...)
+	m.wheres = append(m.wheres, "OR "+inConditionMarker)
+	m.args = append(m.args, condition)
 	return m
 }
 
@@ -630,13 +630,13 @@ func (m *Model[T]) WhereNotIn(column string, args []any) *Model[T] {
 		m.buildErr = fmt.Errorf("zorm: WhereNotIn: invalid column %q: %w", column, err)
 		return m
 	}
-	frag, outArgs, err := buildNotInClause(column, args, m.effectiveDialect())
+	condition, err := newInCondition(column, args, true, m.effectiveDialect())
 	if err != nil {
 		m.buildErr = fmt.Errorf("zorm: WhereNotIn: %w", err)
 		return m
 	}
-	m.wheres = append(m.wheres, "AND "+frag)
-	m.args = append(m.args, outArgs...)
+	m.wheres = append(m.wheres, "AND "+inConditionMarker)
+	m.args = append(m.args, condition)
 	return m
 }
 
@@ -651,13 +651,13 @@ func (m *Model[T]) OrWhereNotIn(column string, args []any) *Model[T] {
 		m.buildErr = fmt.Errorf("zorm: OrWhereNotIn: invalid column %q: %w", column, err)
 		return m
 	}
-	frag, outArgs, err := buildNotInClause(column, args, m.effectiveDialect())
+	condition, err := newInCondition(column, args, true, m.effectiveDialect())
 	if err != nil {
 		m.buildErr = fmt.Errorf("zorm: OrWhereNotIn: %w", err)
 		return m
 	}
-	m.wheres = append(m.wheres, "OR "+frag)
-	m.args = append(m.args, outArgs...)
+	m.wheres = append(m.wheres, "OR "+inConditionMarker)
+	m.args = append(m.args, condition)
 	return m
 }
 
@@ -1209,17 +1209,27 @@ func extractQueryConstraints(query any) ([]string, []any, error) {
 		}
 	}
 
+	if builder, ok := query.(interface{ rawPredicates() ([]string, []any) }); ok {
+		wheres, args := builder.rawPredicates()
+		return wheres, args, nil
+	}
 	return constraints.GetWheres(), constraints.GetArgs(), nil
 }
 
 // GetWheres returns the where clauses.
 func (m *Model[T]) GetWheres() []string {
-	return m.wheres
+	wheres, _, _ := resolveInConditions(m.wheres, m.args, m.effectiveDialect())
+	return wheres
 }
 
 // GetArgs returns the WHERE arguments, matching the clauses returned by GetWheres.
 func (m *Model[T]) GetArgs() []any {
-	return m.args
+	_, args, _ := resolveInConditions(m.wheres, m.args, m.effectiveDialect())
+	return args
+}
+
+func (m *Model[T]) rawPredicates() ([]string, []any) {
+	return m.wheres, m.args
 }
 
 // GetOrderBys returns the order by clauses.
@@ -1239,13 +1249,24 @@ func (m *Model[T]) GetLimit() int {
 // failure inside a WithCallback callback would be invisible to the loader — the
 // rejected condition would be dropped and the relation would load every child.
 func (m *Model[T]) GetBuildErr() error {
+	return m.getBuildErrForDialect(m.effectiveDialect())
+}
+
+func (m *Model[T]) getBuildErrForDialect(dialect Dialect) error {
 	if m.buildErr != nil {
 		return m.buildErr
+	}
+	if err := validateInConditions(m.args, dialect); err != nil {
+		return err
 	}
 	// CTE builders remain mutable after attachment. Check them at execution
 	// time as well, including CTEs nested inside other CTE builders.
 	for _, cte := range m.ctes {
-		if builder, ok := cte.Query.(interface{ GetBuildErr() error }); ok {
+		if builder, ok := cte.Query.(interface{ getBuildErrForDialect(Dialect) error }); ok {
+			if err := builder.getBuildErrForDialect(dialect); err != nil {
+				return fmt.Errorf("zorm: WithCTE %q: %w", cte.Name, err)
+			}
+		} else if builder, ok := cte.Query.(interface{ GetBuildErr() error }); ok {
 			if err := builder.GetBuildErr(); err != nil {
 				return fmt.Errorf("zorm: WithCTE %q: %w", cte.Name, err)
 			}

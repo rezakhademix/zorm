@@ -444,7 +444,7 @@ func (m *Model[T]) Count(ctx context.Context) (int64, error) {
 	}
 
 	query := sb.String()
-	args := append(cteArgs, q.args...)
+	args := append(cteArgs, q.GetArgs()...)
 	args = append(args, q.havingArgs...)
 
 	handle, err := checkedReadQueryer(q.queryer())
@@ -542,7 +542,7 @@ func (m *Model[T]) Exists(ctx context.Context) (bool, error) {
 	sb.WriteString(" LIMIT 1")
 
 	query := sb.String()
-	args := append(cteArgs, q.args...)
+	args := append(cteArgs, q.GetArgs()...)
 	args = append(args, q.havingArgs...)
 
 	var exists int
@@ -636,7 +636,7 @@ func (m *Model[T]) aggregateFloat64(ctx context.Context, function, column string
 	q.buildWhereClause(&sb)
 
 	query := sb.String()
-	args := append(cteArgs, q.args...)
+	args := append(cteArgs, q.GetArgs()...)
 
 	handle, err := checkedReadQueryer(q.queryer())
 	if err != nil {
@@ -724,7 +724,7 @@ func (m *Model[T]) CountOver(ctx context.Context, column string) (map[string]int
 	q.buildWhereClause(&sb)
 
 	query := sb.String()
-	args := append(cteArgs, q.args...)
+	args := append(cteArgs, q.GetArgs()...)
 
 	handle, err := checkedReadQueryer(q.queryer())
 	if err != nil {
@@ -873,10 +873,17 @@ func (m *Model[T]) buildSelectQuery() (string, []any) {
 	// Pre-allocate args slice with correct capacity
 	allArgs := make([]any, 0, len(cteArgs)+len(m.args)+len(m.havingArgs))
 	allArgs = append(allArgs, cteArgs...)
-	allArgs = append(allArgs, m.args...)
+	allArgs = append(allArgs, m.GetArgs()...)
 	allArgs = append(allArgs, m.havingArgs...)
 
 	return sb.String(), allArgs
+}
+
+// A CTE is rendered for the connection executing the enclosing statement.
+func (m *Model[T]) buildSelectQueryForDialect(dialect Dialect) (string, []any) {
+	q := m.Clone()
+	q.dialect = dialect
+	return q.buildSelectQuery()
 }
 
 // buildWithClause constructs the WITH clause for CTEs.
@@ -898,9 +905,9 @@ func (m *Model[T]) buildWithClause(sb *strings.Builder) []any {
 		if q, ok := cte.Query.(string); ok {
 			sb.WriteString(q)
 		} else if subBuilder, ok := cte.Query.(interface {
-			buildSelectQuery() (string, []any)
+			buildSelectQueryForDialect(Dialect) (string, []any)
 		}); ok {
-			subQuery, subArgs := subBuilder.buildSelectQuery()
+			subQuery, subArgs := subBuilder.buildSelectQueryForDialect(m.effectiveDialect())
 			sb.WriteString(subQuery)
 			args = append(args, subArgs...)
 		}
@@ -934,7 +941,7 @@ func (m *Model[T]) buildJoinClause(sb *strings.Builder) {
 func (m *Model[T]) buildWhereClause(sb *strings.Builder) {
 	if len(m.wheres) > 0 {
 		sb.WriteString(" WHERE ")
-		writeWhereConditions(sb, m.wheres)
+		writeWhereConditions(sb, m.GetWheres())
 	}
 }
 
@@ -944,13 +951,13 @@ func (m *Model[T]) buildEntityWhereClause(sb *strings.Builder, pkVal any) []any 
 	sb.WriteString(" WHERE ")
 	if len(m.wheres) > 0 {
 		sb.WriteByte('(')
-		writeWhereConditions(sb, m.wheres)
+		writeWhereConditions(sb, m.GetWheres())
 		sb.WriteString(") AND ")
 	}
 	sb.WriteString(m.modelInfo.PrimaryKey)
 	sb.WriteString(" = ?")
 	args := make([]any, 0, len(m.args)+1)
-	args = append(args, m.args...)
+	args = append(args, m.GetArgs()...)
 	return append(args, pkVal)
 }
 
@@ -2560,7 +2567,7 @@ func (m *Model[T]) execDelete(ctx context.Context) error {
 	m.buildWhereClause(&sb)
 
 	query := sb.String()
-	args := append(cteArgs, m.args...)
+	args := append(cteArgs, m.GetArgs()...)
 
 	var err error
 	// Use prepared statement if caching is enabled
@@ -3116,7 +3123,7 @@ func (m *Model[T]) execUpdateMany(ctx context.Context, values map[string]any, fo
 	args := make([]any, 0, len(cteArgs)+len(setArgs)+len(m.args))
 	args = append(args, cteArgs...)
 	args = append(args, setArgs...)
-	args = append(args, m.args...)
+	args = append(args, m.GetArgs()...)
 
 	query := sb.String()
 	_, err := m.queryerForWrite().ExecContext(ctx, rebind(query), args...)
@@ -3264,7 +3271,7 @@ func (m *Model[T]) updateManyByKeyBatch(ctx context.Context, lookupColumn, targe
 	sb.WriteString(" WHERE ")
 	if len(m.wheres) > 0 {
 		sb.WriteByte('(')
-		writeWhereConditions(sb, m.wheres)
+		writeWhereConditions(sb, m.GetWheres())
 		sb.WriteString(") AND ")
 	}
 	sb.WriteString(lookupColumn)
@@ -3273,7 +3280,7 @@ func (m *Model[T]) updateManyByKeyBatch(ctx context.Context, lookupColumn, targe
 	sb.WriteString(")")
 
 	// Append existing WHERE args, then IN args
-	args = append(args, m.args...)
+	args = append(args, m.GetArgs()...)
 	args = append(args, lookupKeys...)
 
 	query := sb.String()
