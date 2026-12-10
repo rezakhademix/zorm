@@ -505,12 +505,12 @@ err := zorm.New[User]().BulkInsert(ctx, users)
 single multi-row INSERT. `CreateMany` uses this path too when create hooks are
 present; hook-free PostgreSQL batches use fewer round trips.
 
-|                                | `CreateMany`                              | `BulkInsert`                             |
-| ------------------------------ | ----------------------------------------- | ---------------------------------------- |
+|                                | `CreateMany`                                             | `BulkInsert`                             |
+| ------------------------------ | -------------------------------------------------------- | ---------------------------------------- |
 | SQL shape                      | multi-row on PostgreSQL; per-row on SQLite or with hooks | one prepared statement, executed per row |
-| `created_at` auto-set          | yes                                       | yes                                      |
-| `BeforeCreate` / `AfterCreate` | yes                                       | yes                                      |
-| Mixed set/unset primary keys   | split into two INSERTs in one transaction | inserted as two groups                   |
+| `created_at` auto-set          | yes                                                      | yes                                      |
+| `BeforeCreate` / `AfterCreate` | yes                                                      | yes                                      |
+| Mixed set/unset primary keys   | split into two INSERTs in one transaction                | inserted as two groups                   |
 
 `BulkInsert` runs `BeforeCreate` for the whole batch *before* the first row is
 written, so a hook may still change the values that get inserted.
@@ -553,6 +553,7 @@ err = zorm.New[Order]().
 - Uses efficient CASE WHEN syntax (single query for all updates)
 - Supports any map key/value types (string, int, float64, bool, etc.)
 - Automatically chunks large maps (500+ entries) with transaction safety
+- Chunked updates reject changing the lookup column with `ErrInvalidModel` before writing; use a stable lookup key for maps larger than 500 entries.
 - Combines with existing WHERE conditions
 - Auto-updates `updated_at` timestamp if the column exists. `Create`/`CreateMany` also auto-populate `created_at` when present and unset.
 
@@ -884,7 +885,7 @@ zorm.ClearOriginals(user)
 | Method                                      | Description                                       |
 | ------------------------------------------- | ------------------------------------------------- |
 | `Create(ctx, entity)`                       | Insert single record                              |
-| `CreateMany(ctx, entities)`                 | Insert multiple records and honor create hooks          |
+| `CreateMany(ctx, entities)`                 | Insert multiple records and honor create hooks    |
 | `BulkInsert(ctx, entities)`                 | Insert multiple records, running the create hooks |
 | `Update(ctx, entity)`                       | Update all non-PK columns by primary key          |
 | `Save(ctx, entity)`                         | Update only dirty columns; optimistic-lock aware  |
@@ -949,10 +950,10 @@ when zorm owns the transaction, the batch is rolled back.
 | `CreateManyNewPK(ctx, entities)`                                                 | Insert rows known to have unset auto-generated keys   | [Fresh inserts](#fresh-inserts-and-atomic-batches)                 |
 | `UpdateColumns(ctx, entity, columns...)`                                         | Write an explicit column list by primary key          | [Selected fields](#updating-selected-fields-including-zero-values) |
 | `Exclude(columns...)`                                                            | Exclude columns from `Update` or `Save`               | [Dirty tracking](#inspecting-dirty-fields-and-pending-changes)     |
-| `ForceUpdateAll(ctx, values)` | Allow an update without WHERE | [Filtered batches](#updating-a-filtered-batch) |
+| `ForceUpdateAll(ctx, values)`                                                    | Allow an update without WHERE                         | [Filtered batches](#updating-a-filtered-batch)                     |
 | `ForceDeleteAll(ctx)`                                                            | Allow a delete without WHERE                          | [Deleting records](#deleting-records)                              |
 | `Cursor(ctx)`                                                                    | Stream mapped rows                                    | [Cursor](#cursor-memory-efficient-iteration)                       |
-| `Chunk(ctx, size, callback)`                                                     | Process batches using an ordered cursor                    | [Chunking](#chunking-large-datasets)                               |
+| `Chunk(ctx, size, callback)`                                                     | Process batches using an ordered cursor               | [Chunking](#chunking-large-datasets)                               |
 | `Paginate(ctx, page, perPage)`                                                   | Return data and total-count metadata                  | [Pagination](#pagination)                                          |
 | `SimplePaginate(ctx, page, perPage)`                                             | Return data without a count query                     | [Pagination](#pagination)                                          |
 | `Join`, `LeftJoin`, `RightJoin`, `CrossJoin`                                     | Build SQL joins                                       | [Joins](#joins-and-result-structs)                                 |
@@ -2280,6 +2281,9 @@ the matching keys. The comma-separated column list is trusted SQL text, so
 keep it application-controlled. `WithCallback` applies WHERE, ordering, and
 limit constraints; it does not transfer a callback's `Select`, `Offset`,
 joins, or grouping into the relation query.
+Non-nil callbacks on `MorphTo` return `ErrInvalidRelation`; they cannot be
+applied through a single typed query builder. Use `With` or `WithMorph` for
+unconstrained polymorphic loading.
 
 Use the exact exported field name in relation paths, such as `Posts.Author`.
 Nested paths require each intermediate model to define the corresponding

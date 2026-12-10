@@ -276,16 +276,19 @@ func (m *Model[T]) reset() {
 	// Reuse slices if they have reasonable capacity, otherwise replace
 	// This prevents memory bloat from queries with many conditions
 	if cap(m.columns) <= maxPooledSliceCap {
+		clear(m.columns[:cap(m.columns)])
 		m.columns = m.columns[:0]
 	} else {
 		m.columns = nil
 	}
 	if cap(m.wheres) <= maxPooledSliceCap {
+		clear(m.wheres[:cap(m.wheres)])
 		m.wheres = m.wheres[:0]
 	} else {
 		m.wheres = nil
 	}
 	if cap(m.args) <= maxPooledSliceCap {
+		clear(m.args[:cap(m.args)])
 		m.args = m.args[:0]
 	} else {
 		m.args = nil

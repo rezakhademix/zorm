@@ -892,30 +892,20 @@ func (m *Model[T]) loadBelongsToMany(ctx context.Context, results []*T, relConfi
 
 	// 2. Get IDs from results
 	ids := make([]any, len(results))
-	pkField := m.modelInfo.PrimaryKey
-
-	// Determine Local Key
-	localKeyField := pkField
-	if localKey != "" {
-		if field, ok := m.modelInfo.Columns[localKey]; ok {
-			localKeyField = field.Name
-		} else {
-			localKeyField = localKey // Assume it's a struct field name
-		}
-	} else {
-		if field, ok := m.modelInfo.Columns[pkField]; ok {
-			localKeyField = field.Name
-		}
+	if localKey == "" {
+		localKey = m.modelInfo.PrimaryKey
+	}
+	keyField := m.modelInfo.Columns[localKey]
+	if keyField == nil {
+		keyField = m.modelInfo.Fields[localKey]
+	}
+	if keyField == nil {
+		return nil
 	}
 
 	for i, res := range results {
 		val := reflect.ValueOf(res).Elem()
-		fVal := val.FieldByName(localKeyField)
-		if fVal.IsValid() {
-			ids[i] = fieldDatabaseValue(fVal)
-		} else {
-			ids[i] = nil
-		}
+		ids[i] = fieldDatabaseValue(val.FieldByIndex(keyField.Index))
 	}
 
 	// Default keys
@@ -1261,7 +1251,7 @@ func extractRelationConstraints(rel Relation, callback any, ctx context.Context,
 
 	relatedModel := rel.NewModel(ctx, db)
 	if relatedModel == nil {
-		return nil
+		return &relationConstraints{buildErr: fmt.Errorf("zorm: %w: WithCallback is unsupported for %s", ErrInvalidRelation, rel.RelationType())}
 	}
 
 	// Apply callback via reflection
@@ -1951,29 +1941,20 @@ func (m *Model[T]) loadBelongsToManyDynamic(ctx context.Context, results []any, 
 
 	// Get IDs from results
 	ids := make([]any, len(results))
-	pkField := modelInfo.PrimaryKey
-
-	localKeyField := pkField
-	if localKey != "" {
-		if field, ok := modelInfo.Columns[localKey]; ok {
-			localKeyField = field.Name
-		} else {
-			localKeyField = localKey
-		}
-	} else {
-		if field, ok := modelInfo.Columns[pkField]; ok {
-			localKeyField = field.Name
-		}
+	if localKey == "" {
+		localKey = modelInfo.PrimaryKey
+	}
+	keyField := modelInfo.Columns[localKey]
+	if keyField == nil {
+		keyField = modelInfo.Fields[localKey]
+	}
+	if keyField == nil {
+		return nil
 	}
 
 	for i, res := range results {
 		val := reflect.ValueOf(res).Elem()
-		fVal := val.FieldByName(localKeyField)
-		if fVal.IsValid() {
-			ids[i] = fieldDatabaseValue(fVal)
-		} else {
-			ids[i] = nil
-		}
+		ids[i] = fieldDatabaseValue(val.FieldByIndex(keyField.Index))
 	}
 
 	if foreignKey == "" {

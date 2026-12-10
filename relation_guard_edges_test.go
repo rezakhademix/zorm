@@ -118,8 +118,8 @@ func TestRelationGuards_ForeignFieldFallbacksAndMissingMorphFields(t *testing.T)
 	if rc := extractRelationConstraints(HasMany[failureChild]{}, nil, ctx, m.db); rc != nil {
 		t.Error("nil callback generated constraints")
 	}
-	if rc := extractRelationConstraints(MorphTo[any]{}, func(any) {}, ctx, m.db); rc != nil {
-		t.Error("dynamic morph target should not construct an untyped query")
+	if rc := extractRelationConstraints(MorphTo[any]{}, func(any) {}, ctx, m.db); rc == nil || !errors.Is(rc.buildErr, ErrInvalidRelation) {
+		t.Error("dynamic morph target should reject an unsupported callback")
 	}
 	if rc := extractRelationConstraints(HasMany[failureChild]{}, 42, ctx, m.db); rc == nil || !errors.Is(rc.buildErr, ErrInvalidRelation) {
 		t.Error("non-function callback should return ErrInvalidRelation")
