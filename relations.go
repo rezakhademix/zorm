@@ -846,7 +846,7 @@ func (m *Model[T]) loadHasMany(ctx context.Context, results []*T, relConfig any,
 		if children, ok := relatedMap[parentID]; ok {
 			relField := m.modelInfo.GetRelationField(parentVal, relName)
 			if relField.IsValid() && relField.CanSet() {
-				setRelationValue(relField, children)
+				m.setRelationValue(relField, children)
 			}
 		}
 	}
@@ -877,6 +877,21 @@ func setRelationValue(relField reflect.Value, children []reflect.Value) {
 		relField.Set(children[0])
 	default:
 		relField.Set(children[0].Elem())
+	}
+}
+
+// setRelationValue keeps baselines on the final addresses of value relations.
+func (m *Model[T]) setRelationValue(relField reflect.Value, children []reflect.Value) {
+	setRelationValue(relField, children)
+	if len(children) == 0 {
+		return
+	}
+	if relField.Kind() == reflect.Struct {
+		copyValueRelationOriginals(children[0].Elem(), relField, m.trackingScope, m.tx, m.txState)
+	} else if relField.Kind() == reflect.Slice && relField.Type().Elem().Kind() == reflect.Struct {
+		for i, child := range children {
+			copyValueRelationOriginals(child.Elem(), relField.Index(i), m.trackingScope, m.tx, m.txState)
+		}
 	}
 }
 
@@ -1074,7 +1089,7 @@ func (m *Model[T]) loadBelongsToMany(ctx context.Context, results []*T, relConfi
 		if len(children) > 0 {
 			relField := m.modelInfo.GetRelationField(parentVal, relName)
 			if relField.IsValid() && relField.CanSet() {
-				setRelationValue(relField, children)
+				m.setRelationValue(relField, children)
 			}
 		}
 	}
@@ -1223,11 +1238,7 @@ func (m *Model[T]) loadBelongsTo(ctx context.Context, results []*T, relConfig an
 			parentVal := reflect.ValueOf(parent).Elem()
 			relField := m.modelInfo.GetRelationField(parentVal, relName)
 			if relField.IsValid() && relField.CanSet() {
-				if relField.Kind() == reflect.Pointer {
-					relField.Set(relatedRecord)
-				} else {
-					relField.Set(relatedRecord.Elem())
-				}
+				m.setRelationValue(relField, []reflect.Value{relatedRecord})
 			}
 		}
 	}
@@ -1555,7 +1566,7 @@ func (m *Model[T]) loadMorphOneOrMany(ctx context.Context, results []*T, relConf
 			if relField.IsValid() && relField.CanSet() {
 				// MorphOne declares a pointer/struct field and MorphMany a slice,
 				// which is exactly what setRelationValue dispatches on.
-				setRelationValue(relField, children)
+				m.setRelationValue(relField, children)
 			}
 		}
 	}
@@ -1779,7 +1790,7 @@ func (m *Model[T]) loadHasManyDynamic(ctx context.Context, results []any, modelT
 		if children, ok := relatedMap[parentID]; ok {
 			relField := modelInfo.GetRelationField(parentVal, relName)
 			if relField.IsValid() && relField.CanSet() {
-				setRelationValue(relField, children)
+				m.setRelationValue(relField, children)
 			}
 		}
 	}
@@ -1914,11 +1925,7 @@ func (m *Model[T]) loadBelongsToDynamic(ctx context.Context, results []any, mode
 			parentVal := reflect.ValueOf(parent).Elem()
 			relField := modelInfo.GetRelationField(parentVal, relName)
 			if relField.IsValid() && relField.CanSet() {
-				if relField.Kind() == reflect.Pointer {
-					relField.Set(relatedRecord)
-				} else {
-					relField.Set(relatedRecord.Elem())
-				}
+				m.setRelationValue(relField, []reflect.Value{relatedRecord})
 			}
 		}
 	}
@@ -2112,7 +2119,7 @@ func (m *Model[T]) loadBelongsToManyDynamic(ctx context.Context, results []any, 
 		if len(children) > 0 {
 			relField := modelInfo.GetRelationField(parentVal, relName)
 			if relField.IsValid() && relField.CanSet() {
-				setRelationValue(relField, children)
+				m.setRelationValue(relField, children)
 			}
 		}
 	}
@@ -2221,7 +2228,7 @@ func (m *Model[T]) loadMorphOneOrManyDynamic(ctx context.Context, results []any,
 		if children, ok := relatedMap[parentID]; ok {
 			relField := modelInfo.GetRelationField(parentVal, relName)
 			if relField.IsValid() && relField.CanSet() {
-				setRelationValue(relField, children)
+				m.setRelationValue(relField, children)
 			}
 		}
 	}
@@ -2323,7 +2330,13 @@ func (m *Model[T]) Attach(ctx context.Context, entity *T, relation string, ids [
 
 	// Find all unique pivot columns
 	pivotColsMap := make(map[string]bool)
-	for _, data := range pivotData {
+	pivotDataByKey := make(map[string]map[string]any, len(pivotData))
+	for id, data := range pivotData {
+		key := anyToKeyString(id)
+		if _, exists := pivotDataByKey[key]; exists {
+			return fmt.Errorf("zorm: %w: duplicate pivot data for key %q", ErrInvalidConfig, key)
+		}
+		pivotDataByKey[key] = data
 		for k := range data {
 			pivotColsMap[k] = true
 		}
@@ -2366,10 +2379,8 @@ func (m *Model[T]) Attach(ctx context.Context, entity *T, relation string, ids [
 		// Add extra values
 		for _, col := range extraCols {
 			var val any
-			if pivotData != nil {
-				if data, ok := pivotData[id]; ok {
-					val = data[col]
-				}
+			if data, ok := pivotDataByKey[anyToKeyString(id)]; ok {
+				val = data[col]
 			}
 			args = append(args, val)
 		}
