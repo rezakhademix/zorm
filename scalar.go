@@ -328,9 +328,7 @@ func (q *ScalarQuery[T]) Having(query string, args ...any) *ScalarQuery[T] {
 		return q
 	}
 
-	if len(args) > 0 && !strings.Contains(query, "?") {
-		query = strings.TrimSpace(query) + " ?"
-	}
+	query = normalizeHaving(query, len(args))
 	q.havings = append(q.havings, query)
 	q.havingArgs = append(q.havingArgs, args...)
 	return q
@@ -486,10 +484,7 @@ func (q *ScalarQuery[T]) buildQuery() string {
 		sb.WriteString(strings.Join(q.groupBys, ", "))
 	}
 
-	if len(q.havings) > 0 {
-		sb.WriteString(" HAVING ")
-		sb.WriteString(strings.Join(q.havings, " AND "))
-	}
+	writeHavingClause(sb, q.havings)
 
 	if len(q.orderBys) > 0 {
 		sb.WriteString(" ORDER BY ")

@@ -141,6 +141,12 @@ func fastEqual(a, b any) bool {
 	return reflect.DeepEqual(a, b)
 }
 
+// entityKey separates types that can occupy the same memory address.
+type entityKey struct {
+	address uintptr
+	typ     reflect.Type
+}
+
 // entityRef identifies the entity a tracking entry was created for.
 //
 // Entries are keyed by the entity's pointer address, and an address can be
@@ -196,10 +202,11 @@ func (w weakRef[T]) copyOriginals(entity any, scope *TrackingScope, tx *sql.Tx, 
 func copyValueRelationOriginals(source, destination reflect.Value, scope *TrackingScope, tx *sql.Tx, state *transactionState) {
 	entity := source.Addr().Interface()
 	tracker := globalTracker.Load()
-	shard := tracker.getShard(source.Addr().Pointer())
+	key := entityKey{address: source.Addr().Pointer(), typ: source.Type()}
+	shard := tracker.getShard(key.address)
 	shard.mu.Lock()
 	var ref entityRef
-	if entry := shard.items[source.Addr().Pointer()]; entry != nil && entry.ref != nil && entry.ref.matches(entity) {
+	if entry := shard.items[key]; entry != nil && entry.ref != nil && entry.ref.matches(entity) {
 		ref = entry.ref
 	}
 	shard.mu.Unlock()
@@ -216,7 +223,7 @@ func copyValueRelationOriginals(source, destination reflect.Value, scope *Tracki
 
 // trackerEntry represents a single entity's tracking data in the LRU cache.
 type trackerEntry struct {
-	key       uintptr
+	key       entityKey
 	originals map[string]any
 	ref       entityRef     // Identifies the entity this baseline belongs to
 	tx        *sql.Tx       // Caller-owned transaction that produced the baseline
@@ -226,7 +233,7 @@ type trackerEntry struct {
 // lruTrackerShard is a single shard of the tracker with its own lock.
 type lruTrackerShard struct {
 	mu      sync.Mutex
-	items   map[uintptr]*trackerEntry
+	items   map[entityKey]*trackerEntry
 	lruList *list.List // Front = most recently used, Back = least recently used
 }
 
@@ -253,7 +260,7 @@ func newLRUTracker(capacity int) *lruTracker {
 
 	for i := 0; i < shardCount; i++ {
 		t.shards[i] = &lruTrackerShard{
-			items:   make(map[uintptr]*trackerEntry),
+			items:   make(map[entityKey]*trackerEntry),
 			lruList: list.New(),
 		}
 	}
@@ -274,10 +281,10 @@ func (t *lruTracker) getShard(key uintptr) *lruTrackerShard {
 
 // Store adds or updates tracking data for an entity. ref identifies the entity
 // the baseline belongs to; see entityRef.
-func (t *lruTracker) Store(key uintptr, originals map[string]any, ref entityRef) {
+func (t *lruTracker) Store(key entityKey, originals map[string]any, ref entityRef) {
 	t.storeMu.Lock()
 	defer t.storeMu.Unlock()
-	shard := t.getShard(key)
+	shard := t.getShard(key.address)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
@@ -335,8 +342,8 @@ func (t *lruTracker) Store(key uintptr, originals map[string]any, ref entityRef)
 // Load retrieves tracking data for entity, which must be the entity the key
 // was derived from. An entry whose ref no longer matches belongs to a different
 // entity that previously occupied this address, so it is not returned.
-func (t *lruTracker) Load(key uintptr, entity any) (map[string]any, bool) {
-	shard := t.getShard(key)
+func (t *lruTracker) Load(key entityKey, entity any) (map[string]any, bool) {
+	shard := t.getShard(key.address)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
@@ -356,13 +363,13 @@ func (t *lruTracker) Load(key uintptr, entity any) (map[string]any, bool) {
 // LoadForTransaction rejects a baseline produced by another caller-owned
 // transaction. Its commit/rollback is invisible to ZORM, so it cannot be reused
 // outside that transaction without reloading the entity.
-func (t *lruTracker) LoadForTransaction(key uintptr, entity any, tx *sql.Tx) (map[string]any, bool) {
+func (t *lruTracker) LoadForTransaction(key entityKey, entity any, tx *sql.Tx) (map[string]any, bool) {
 	originals, _, ok := t.loadTransactionBaseline(key, entity, tx)
 	return originals, ok
 }
 
-func (t *lruTracker) loadTransactionBaseline(key uintptr, entity any, tx *sql.Tx) (map[string]any, *sql.Tx, bool) {
-	shard := t.getShard(key)
+func (t *lruTracker) loadTransactionBaseline(key entityKey, entity any, tx *sql.Tx) (map[string]any, *sql.Tx, bool) {
+	shard := t.getShard(key.address)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 	entry, exists := shard.items[key]
@@ -373,8 +380,8 @@ func (t *lruTracker) loadTransactionBaseline(key uintptr, entity any, tx *sql.Tx
 	return entry.originals, entry.tx, true
 }
 
-func (t *lruTracker) BindTransaction(key uintptr, entity any, tx *sql.Tx) {
-	shard := t.getShard(key)
+func (t *lruTracker) BindTransaction(key entityKey, entity any, tx *sql.Tx) {
+	shard := t.getShard(key.address)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 	if entry, exists := shard.items[key]; exists && (entry.ref == nil || entry.ref.matches(entity)) {
@@ -383,7 +390,7 @@ func (t *lruTracker) BindTransaction(key uintptr, entity any, tx *sql.Tx) {
 }
 
 // Delete removes tracking data for an entity.
-func (t *lruTracker) Delete(key uintptr) {
+func (t *lruTracker) Delete(key entityKey) {
 	t.deleteMatching(key, nil)
 }
 
@@ -393,8 +400,8 @@ func (t *lruTracker) Delete(key uintptr) {
 // This matters for deferred cleanup such as TrackingScope.Close: by the time it
 // runs, the scoped entity may have been collected and its address reused by an
 // unrelated entity, whose baseline must not be dropped.
-func (t *lruTracker) deleteMatching(key uintptr, ref entityRef) {
-	shard := t.getShard(key)
+func (t *lruTracker) deleteMatching(key entityKey, ref entityRef) {
+	shard := t.getShard(key.address)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
@@ -419,7 +426,7 @@ func (t *lruTracker) Clear() {
 		shard := t.shards[i]
 		shard.mu.Lock()
 		t.count.Add(-int64(len(shard.items)))
-		shard.items = make(map[uintptr]*trackerEntry)
+		shard.items = make(map[entityKey]*trackerEntry)
 		shard.lruList.Init()
 		shard.mu.Unlock()
 	}
@@ -449,20 +456,20 @@ func (s *lruTrackerShard) evictLRU() {
 // tracking data to persist beyond the operation.
 type TrackingScope struct {
 	mu     sync.Mutex
-	keys   map[uintptr]entityRef
+	keys   map[entityKey]entityRef
 	closed atomic.Bool
 }
 
 // NewTrackingScope creates a new tracking scope.
 func NewTrackingScope() *TrackingScope {
 	return &TrackingScope{
-		keys: make(map[uintptr]entityRef),
+		keys: make(map[entityKey]entityRef),
 	}
 }
 
 // track records a key and the entity reference it was stored with, so Close can
 // delete only the entries this scope actually created.
-func (s *TrackingScope) track(key uintptr, ref entityRef) {
+func (s *TrackingScope) track(key entityKey, ref entityRef) {
 	if s == nil {
 		return
 	}
@@ -543,11 +550,12 @@ func TrackedEntityCount() int {
 	return globalTracker.Load().Len()
 }
 
-// getEntityKey returns the unique key for an entity pointer.
+// getEntityKey distinguishes entity types that share an address, such as a
+// parent and an inline relation stored in its first field.
 // This is extracted to a helper to ensure consistent key generation
 // and reduce repeated reflection calls.
-func getEntityKey[T any](entity *T) uintptr {
-	return reflect.ValueOf(entity).Pointer()
+func getEntityKey[T any](entity *T) entityKey {
+	return entityKey{address: reflect.ValueOf(entity).Pointer(), typ: reflect.TypeFor[T]()}
 }
 
 // trackOriginals stores the current field values of an entity as originals.
@@ -601,7 +609,11 @@ func rememberEntityOriginals[T any](entity *T, modelInfo *ModelInfo, tx *sql.Tx,
 	key := getEntityKey(entity)
 	originals, originalTx, tracked := globalTracker.Load().loadTransactionBaseline(key, entity, tx)
 	ref := weakRef[T]{p: weak.Make(entity)}
-	state.remember(key, func(rolledBack bool) {
+	state.remember(ref, func(rolledBack bool) {
+		entity := ref.p.Value()
+		if entity == nil {
+			return
+		}
 		if !rolledBack || !tracked {
 			ClearOriginals(entity)
 			return

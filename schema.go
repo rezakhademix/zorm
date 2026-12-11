@@ -735,7 +735,8 @@ func isRelationField(t reflect.Type) bool {
 	// their underlying type would otherwise look like a relation.
 	if t.Implements(reflect.TypeFor[sql.Scanner]()) ||
 		reflect.PointerTo(t).Implements(reflect.TypeFor[sql.Scanner]()) ||
-		t.Implements(reflect.TypeFor[driver.Valuer]()) {
+		t.Implements(reflect.TypeFor[driver.Valuer]()) ||
+		reflect.PointerTo(t).Implements(reflect.TypeFor[driver.Valuer]()) {
 		return false
 	}
 	switch t.Kind() {
@@ -866,8 +867,11 @@ func setFieldValue(field reflect.Value, value any) error {
 		if scanner, ok := field.Addr().Interface().(sql.Scanner); ok {
 			return scanner.Scan(nil)
 		}
-		// If field is not pointer, we can't set nil. Ignore or error?
-		// Ignore is safer for partial updates.
+		switch field.Kind() {
+		case reflect.Slice, reflect.Map, reflect.Interface:
+			field.SetZero()
+		}
+		// Non-nullable scalars cannot represent SQL NULL; preserve their value.
 		return nil
 	}
 

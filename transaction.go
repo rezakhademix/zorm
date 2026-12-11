@@ -18,13 +18,14 @@ type Tx struct {
 
 // transactionState retains the first baseline for each entity touched by a
 // managed transaction. A rollback restores it; an uncertain outcome invalidates it.
+// Weak-reference keys distinguish allocations even if an address is recycled.
 type transactionState struct {
 	mu          sync.Mutex
-	originals   map[uintptr]func(bool)
+	originals   map[entityRef]func(bool)
 	callerOwned bool
 }
 
-func (s *transactionState) remember(key uintptr, restore func(bool)) {
+func (s *transactionState) remember(key entityRef, restore func(bool)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.originals != nil {
@@ -114,7 +115,7 @@ func transaction(ctx context.Context, db *sql.DB, fn func(tx *Tx) error) (err er
 		return err
 	}
 
-	zTx := &Tx{Tx: tx, db: db, ctx: ctx, state: &transactionState{originals: make(map[uintptr]func(bool))}}
+	zTx := &Tx{Tx: tx, db: db, ctx: ctx, state: &transactionState{originals: make(map[entityRef]func(bool))}}
 
 	callbackReturned := false
 	defer func() {

@@ -1232,6 +1232,12 @@ and return zero for an empty or NULL aggregate. `Min` and `Max` accept numeric
 columns. For exact decimal or financial arithmetic, select into an appropriate
 decimal representation with SQL and a compatible scanner.
 
+For numeric aggregates, `Distinct()` deduplicates the requested column:
+`Distinct().Sum(ctx, "amount")` executes `SUM(DISTINCT amount)`, independently
+of any `Select` projection. This also applies to `Avg`, `Min`, and `Max`.
+`DistinctBy` (`DISTINCT ON`) returns `ErrInvalidModel` for these helpers; use
+an explicit aggregate over a subquery through `Raw(...).Get(ctx)` instead.
+
 ```go
 // Count matching users
 count, err := zorm.New[User]().Where("active", true).Count(ctx)
@@ -1736,6 +1742,9 @@ a resolver is configured, so replication lag cannot decide these writes.
 Null search attributes (including typed nil pointers and null `driver.Valuer`
 values) use `IS NULL`. Map assignments unwrap pointers and database value wrappers
 before conversion, and propagate conversion errors.
+Explicit nil assignments clear nullable pointers, slices, maps, and interfaces;
+custom scanners receive `Scan(nil)`. Omitted fields and non-nullable scalar
+fields assigned nil keep their existing values.
 
 Use search attributes backed by a database unique constraint. `values` are
 defaults only for `FirstOrCreate`; an existing row is returned unchanged.

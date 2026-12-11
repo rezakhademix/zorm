@@ -57,7 +57,7 @@ func TestHaving_Multiple(t *testing.T) {
 	m.Having("MAX(temp) < 100")
 
 	query, _ := m.buildSelectQuery()
-	expected := "SELECT * FROM test_models GROUP BY city HAVING COUNT(*) > 5 AND MAX(temp) < 100"
+	expected := "SELECT * FROM test_models GROUP BY city HAVING (COUNT(*) > 5) AND (MAX(temp) < 100)"
 
 	if strings.TrimSpace(query) != expected {
 		t.Errorf("expected query %q, got %q", expected, query)
