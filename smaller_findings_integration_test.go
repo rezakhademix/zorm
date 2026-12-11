@@ -66,7 +66,7 @@ func TestCreateMany_RunsBeforeCreate(t *testing.T) {
 func TestDirtyTracker_DoesNotEvictBeforeCapacity(t *testing.T) {
 	tracker := newLRUTracker(1000)
 	for i := uintptr(1); i <= 1000; i++ {
-		tracker.Store(i, map[string]any{"id": i}, nil)
+		tracker.Store(entityKey{address: i}, map[string]any{"id": i}, nil)
 	}
 	if tracker.Len() != 1000 {
 		t.Fatalf("evicted before capacity: %d entries", tracker.Len())

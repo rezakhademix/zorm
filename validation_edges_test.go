@@ -60,7 +60,7 @@ func TestDirtyAPI_NilAndUntrackedEntities(t *testing.T) {
 	if scope.Len() != 0 {
 		t.Error("nil scope must report zero entities")
 	}
-	scope.track(1, nil)
+	scope.track(entityKey{address: 1}, nil)
 	entity = &ExModel{ID: 1, Name: "A"}
 	if !m.HasDirtyFields(entity) {
 		t.Error("untracked non-nil entity should be considered dirty")

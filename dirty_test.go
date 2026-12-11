@@ -751,11 +751,11 @@ func TestUpdateWithExcludePreventsUniqueConflict(t *testing.T) {
 // Memory Management Tests
 // ============================================================
 
-func trackerKeysInShard(tracker *lruTracker, count int) []uintptr {
-	keys := make([]uintptr, 0, count)
+func trackerKeysInShard(tracker *lruTracker, count int) []entityKey {
+	keys := make([]entityKey, 0, count)
 	for key := uintptr(0); len(keys) < count; key++ {
 		if tracker.getShard(key) == tracker.getShard(0) {
-			keys = append(keys, key)
+			keys = append(keys, entityKey{address: key})
 		}
 	}
 	return keys
@@ -839,10 +839,10 @@ func TestLRUTracker_Update(t *testing.T) {
 	tracker := newLRUTracker(3)
 
 	// Add entity
-	tracker.Store(1, map[string]any{"name": "user1"}, nil)
+	tracker.Store(entityKey{address: 1}, map[string]any{"name": "user1"}, nil)
 
 	// Update entity
-	tracker.Store(1, map[string]any{"name": "user1_updated"}, nil)
+	tracker.Store(entityKey{address: 1}, map[string]any{"name": "user1_updated"}, nil)
 
 	// Should still have only 1 entity
 	if tracker.Len() != 1 {
@@ -850,7 +850,7 @@ func TestLRUTracker_Update(t *testing.T) {
 	}
 
 	// Should have updated value
-	originals, ok := tracker.Load(1, nil)
+	originals, ok := tracker.Load(entityKey{address: 1}, nil)
 	if !ok {
 		t.Fatal("Expected entity 1 to exist")
 	}
@@ -862,20 +862,20 @@ func TestLRUTracker_Update(t *testing.T) {
 func TestLRUTracker_Delete(t *testing.T) {
 	tracker := newLRUTracker(3)
 
-	tracker.Store(1, map[string]any{"name": "user1"}, nil)
-	tracker.Store(2, map[string]any{"name": "user2"}, nil)
+	tracker.Store(entityKey{address: 1}, map[string]any{"name": "user1"}, nil)
+	tracker.Store(entityKey{address: 2}, map[string]any{"name": "user2"}, nil)
 
 	if tracker.Len() != 2 {
 		t.Errorf("Expected 2 entities, got %d", tracker.Len())
 	}
 
-	tracker.Delete(1)
+	tracker.Delete(entityKey{address: 1})
 
 	if tracker.Len() != 1 {
 		t.Errorf("Expected 1 entity after delete, got %d", tracker.Len())
 	}
 
-	if _, ok := tracker.Load(1, nil); ok {
+	if _, ok := tracker.Load(entityKey{address: 1}, nil); ok {
 		t.Error("Expected entity 1 to be deleted")
 	}
 }
@@ -883,8 +883,8 @@ func TestLRUTracker_Delete(t *testing.T) {
 func TestLRUTracker_Clear(t *testing.T) {
 	tracker := newLRUTracker(3)
 
-	tracker.Store(1, map[string]any{"name": "user1"}, nil)
-	tracker.Store(2, map[string]any{"name": "user2"}, nil)
+	tracker.Store(entityKey{address: 1}, map[string]any{"name": "user1"}, nil)
+	tracker.Store(entityKey{address: 2}, map[string]any{"name": "user2"}, nil)
 
 	tracker.Clear()
 
@@ -899,7 +899,7 @@ func TestLRUTracker_Unbounded(t *testing.T) {
 
 	// Add many entities
 	for i := 0; i < 100; i++ {
-		tracker.Store(uintptr(i), map[string]any{"name": "user"}, nil)
+		tracker.Store(entityKey{address: uintptr(i)}, map[string]any{"name": "user"}, nil)
 	}
 
 	// All should exist
@@ -1142,7 +1142,7 @@ func TestDirtyTracking_NoFinalizerAutoCleanup(t *testing.T) {
 	ClearAllOriginals()
 	modelInfo := ParseModel[DirtyUser]()
 
-	var key uintptr
+	var key entityKey
 	func() {
 		user := &DirtyUser{ID: 999, Name: "Temporary", Email: "temp@example.com"}
 		trackOriginals(user, modelInfo)

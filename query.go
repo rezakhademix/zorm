@@ -807,26 +807,40 @@ func (m *Model[T]) Having(query string, args ...any) *Model[T] {
 		return m
 	}
 
-	// Similar to Where, but for HAVING
-	if len(args) > 0 && !strings.Contains(query, "?") {
-		trimmed := strings.TrimSpace(query)
-		hasOperator := false
-		operators := []string{"=", ">", "<", "LIKE", "ILIKE", "IS", "IN"}
-		upper := strings.ToUpper(trimmed)
-		for _, op := range operators {
-			if strings.HasSuffix(upper, op) {
-				hasOperator = true
-			}
-		}
-		if hasOperator {
-			query = trimmed + " ?"
-		} else {
-			query = trimmed + " = ?"
-		}
-	}
+	query = normalizeHaving(query, len(args))
 	m.havings = append(m.havings, query)
 	m.havingArgs = append(m.havingArgs, args...)
 	return m
+}
+
+// normalizeHaving shares shorthand handling between the model and scalar builders.
+func normalizeHaving(query string, argCount int) string {
+	if argCount == 0 || strings.Contains(query, "?") {
+		return query
+	}
+	trimmed := strings.TrimSpace(query)
+	upper := strings.ToUpper(trimmed)
+	for _, op := range []string{"=", ">", "<", "LIKE", "ILIKE", "IS", "IN"} {
+		if strings.HasSuffix(upper, op) {
+			return trimmed + " ?"
+		}
+	}
+	return trimmed + " = ?"
+}
+
+// writeHavingClause keeps each chained expression subject to every other clause.
+func writeHavingClause(sb *strings.Builder, havings []string) {
+	if len(havings) == 0 {
+		return
+	}
+	sb.WriteString(" HAVING ")
+	if len(havings) == 1 {
+		sb.WriteString(havings[0])
+		return
+	}
+	sb.WriteByte('(')
+	sb.WriteString(strings.Join(havings, ") AND ("))
+	sb.WriteByte(')')
 }
 
 // Latest adds an ORDER BY column DESC clause. Defaults to "created_at".

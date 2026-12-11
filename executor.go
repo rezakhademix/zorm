@@ -533,10 +533,7 @@ func (m *Model[T]) Exists(ctx context.Context) (bool, error) {
 		sb.WriteString(" GROUP BY ")
 		sb.WriteString(strings.Join(q.groupBys, ", "))
 	}
-	if len(q.havings) > 0 {
-		sb.WriteString(" HAVING ")
-		sb.WriteString(strings.Join(q.havings, " AND "))
-	}
+	writeHavingClause(&sb, q.havings)
 	if projected {
 		sb.WriteString(") AS _exists_subquery")
 	}
@@ -617,6 +614,9 @@ func (m *Model[T]) aggregateFloat64(ctx context.Context, function, column string
 	if err := validateScalarAggregate(m.groupBys, m.havings); err != nil {
 		return 0, err
 	}
+	if len(m.distinctOn) > 0 {
+		return 0, fmt.Errorf("zorm: %w: numeric aggregates do not support DISTINCT ON; use an explicit aggregate query with Raw and Get", ErrInvalidModel)
+	}
 	if err := validateColumnIdentifier(column); err != nil {
 		return 0, err
 	}
@@ -633,6 +633,9 @@ func (m *Model[T]) aggregateFloat64(ctx context.Context, function, column string
 	sb.WriteString("SELECT ")
 	sb.WriteString(function)
 	sb.WriteByte('(')
+	if q.distinct {
+		sb.WriteString("DISTINCT ")
+	}
 	sb.WriteString(column)
 	sb.WriteString(") FROM ")
 	sb.WriteString(tableName)
@@ -848,10 +851,7 @@ func (m *Model[T]) buildSelectQuery() (string, []any) {
 		sb.WriteString(strings.Join(m.groupBys, ", "))
 	}
 
-	if len(m.havings) > 0 {
-		sb.WriteString(" HAVING ")
-		sb.WriteString(strings.Join(m.havings, " AND "))
-	}
+	writeHavingClause(sb, m.havings)
 
 	if len(m.orderBys) > 0 {
 		sb.WriteString(" ORDER BY ")
@@ -1310,7 +1310,7 @@ func (m *Model[T]) createForLookup(ctx context.Context, entity *T) (retry bool, 
 		return false, err
 	}
 	state := &transactionState{
-		originals:   make(map[uintptr]func(bool)),
+		originals:   make(map[entityRef]func(bool)),
 		callerOwned: m.txState == nil || m.txState.callerOwned,
 	}
 	q := m.Clone()
@@ -2646,8 +2646,9 @@ func bulkInsertChunkSize(columns int) int {
 
 // bulkInsertSQLCache memoizes finished INSERT SQL strings keyed by the
 // (table, columns, rowCount, dialect, pk) shape so the hot loop doesn't
-// rebuild the same multi-thousand-byte string per call.
-var bulkInsertSQLCache sync.Map
+// rebuild the same multi-thousand-byte string per call. Both the entry count
+// and retained SQL/key bytes are bounded.
+var bulkInsertSQLCache = newBulkInsertQueryCache(128, 4<<20)
 
 type bulkInsertCacheKey struct {
 	table   string
@@ -2695,7 +2696,7 @@ func buildBulkInsertSQL(table, pk string, columns []string, numRows int, dialect
 	cols := strings.Join(columns, ", ")
 	key := bulkInsertCacheKey{table: table, cols: cols, rows: numRows, dialect: dialect, pk: pk}
 	if v, ok := bulkInsertSQLCache.Load(key); ok {
-		return v.(string)
+		return v
 	}
 
 	sb := GetStringBuilder()
@@ -2745,8 +2746,7 @@ func buildBulkInsertSQL(table, pk string, columns []string, numRows int, dialect
 	sb.WriteString(pk)
 
 	out := strings.Clone(sb.String())
-	actual, _ := bulkInsertSQLCache.LoadOrStore(key, out)
-	return actual.(string)
+	return bulkInsertSQLCache.Store(key, out)
 }
 
 // CreateMany inserts multiple records, using per-entity inserts when create hooks are present.

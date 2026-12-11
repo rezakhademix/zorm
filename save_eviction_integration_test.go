@@ -47,12 +47,12 @@ func TestSave_EvictionCannotWidenPartialWrite(t *testing.T) {
 				// One entry fits in the tracker. Find a colliding key without
 				// relying on pointer alignment or a particular hash function.
 				tracker := globalTracker.Load()
-				entityKey := getEntityKey(entity)
-				key := entityKey + 1
-				for tracker.getShard(key) != tracker.getShard(entityKey) {
+				identity := getEntityKey(entity)
+				key := identity.address + 1
+				for tracker.getShard(key) != tracker.getShard(identity.address) {
 					key++
 				}
-				tracker.Store(key, map[string]any{"name": "filler"}, nil)
+				tracker.Store(entityKey{address: key}, map[string]any{"name": "filler"}, nil)
 				if IsTracked(entity) {
 					t.Fatal("test did not evict the entity's baseline")
 				}
