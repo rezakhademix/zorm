@@ -226,7 +226,7 @@ func (m *Model[T]) getWithRowLimit(ctx context.Context, beforeFind func([]*T) er
 	if m.stmtCache != nil {
 		var stmt *sql.Stmt
 		var release func()
-		stmt, release, err = m.prepareStmtWithQueryer(ctx, rebind(query), handle)
+		stmt, release, err = m.prepareStmtWithQueryer(ctx, m.effectiveDialect().rebind(query), handle)
 		if err != nil {
 			return nil, WrapQueryError("PREPARE", query, args, err)
 		}
@@ -234,7 +234,7 @@ func (m *Model[T]) getWithRowLimit(ctx context.Context, beforeFind func([]*T) er
 
 		rows, err = stmt.QueryContext(ctx, args...)
 	} else {
-		rows, err = handle.QueryContext(ctx, rebind(query), args...)
+		rows, err = handle.QueryContext(ctx, m.effectiveDialect().rebind(query), args...)
 	}
 
 	if err != nil {
@@ -355,7 +355,7 @@ func (m *Model[T]) Pluck(ctx context.Context, column string) ([]any, error) {
 
 	query, args := q.buildSelectQuery()
 
-	rows, err := handle.QueryContext(ctx, rebind(query), args...)
+	rows, err := handle.QueryContext(ctx, m.effectiveDialect().rebind(query), args...)
 	if err != nil {
 		return nil, WrapQueryError("SELECT", query, args, err)
 	}
@@ -418,14 +418,14 @@ func (m *Model[T]) Count(ctx context.Context) (int64, error) {
 
 		if len(q.distinctOn) > 0 {
 			sb.WriteString("DISTINCT ON (")
-			sb.WriteString(strings.Join(q.distinctOn, ", "))
+			sb.WriteString(sqlColumns(q.distinctOn, sqlColumn))
 			sb.WriteString(") ")
 		} else if q.distinct {
 			sb.WriteString("DISTINCT ")
 		}
 
 		if q.distinct && len(q.columns) > 0 {
-			sb.WriteString(strings.Join(q.columns, ", "))
+			sb.WriteString(sqlColumns(q.columns, sqlProjection))
 		} else if q.distinct {
 			if len(q.joins) > 0 {
 				sb.WriteString(tableReference(tableName))
@@ -463,7 +463,7 @@ func (m *Model[T]) Count(ctx context.Context) (int64, error) {
 	if q.stmtCache != nil {
 		var stmt *sql.Stmt
 		var release func()
-		stmt, release, err = q.prepareStmtWithQueryer(ctx, rebind(query), handle)
+		stmt, release, err = q.prepareStmtWithQueryer(ctx, m.effectiveDialect().rebind(query), handle)
 		if err != nil {
 			return 0, WrapQueryError("PREPARE", query, args, err)
 		}
@@ -471,7 +471,7 @@ func (m *Model[T]) Count(ctx context.Context) (int64, error) {
 
 		err = stmt.QueryRowContext(ctx, args...).Scan(&count)
 	} else {
-		err = handle.QueryRowContext(ctx, rebind(query), args...).Scan(&count)
+		err = handle.QueryRowContext(ctx, m.effectiveDialect().rebind(query), args...).Scan(&count)
 	}
 
 	if err == sql.ErrNoRows {
@@ -517,7 +517,7 @@ func (m *Model[T]) Exists(ctx context.Context) (bool, error) {
 	projected := len(q.columns) > 0 && (len(q.groupBys) > 0 || len(q.havings) > 0)
 	if projected {
 		sb.WriteString("SELECT 1 FROM (SELECT ")
-		sb.WriteString(strings.Join(q.columns, ", "))
+		sb.WriteString(sqlColumns(q.columns, sqlProjection))
 		sb.WriteString(" FROM ")
 	} else if len(q.havings) > 0 && len(q.groupBys) == 0 {
 		// HAVING without GROUP BY needs an aggregate SELECT expression.
@@ -553,7 +553,7 @@ func (m *Model[T]) Exists(ctx context.Context) (bool, error) {
 	if q.stmtCache != nil {
 		var stmt *sql.Stmt
 		var release func()
-		stmt, release, err = q.prepareStmtWithQueryer(ctx, rebind(query), handle)
+		stmt, release, err = q.prepareStmtWithQueryer(ctx, m.effectiveDialect().rebind(query), handle)
 		if err != nil {
 			return false, WrapQueryError("PREPARE", query, args, err)
 		}
@@ -561,7 +561,7 @@ func (m *Model[T]) Exists(ctx context.Context) (bool, error) {
 
 		err = stmt.QueryRowContext(ctx, args...).Scan(&exists)
 	} else {
-		err = handle.QueryRowContext(ctx, rebind(query), args...).Scan(&exists)
+		err = handle.QueryRowContext(ctx, m.effectiveDialect().rebind(query), args...).Scan(&exists)
 	}
 
 	if err == sql.ErrNoRows {
@@ -636,7 +636,7 @@ func (m *Model[T]) aggregateFloat64(ctx context.Context, function, column string
 	if q.distinct {
 		sb.WriteString("DISTINCT ")
 	}
-	sb.WriteString(column)
+	sb.WriteString(sqlColumn(column))
 	sb.WriteString(") FROM ")
 	sb.WriteString(tableName)
 
@@ -657,7 +657,7 @@ func (m *Model[T]) aggregateFloat64(ctx context.Context, function, column string
 	if q.stmtCache != nil {
 		var stmt *sql.Stmt
 		var release func()
-		stmt, release, err = q.prepareStmtWithQueryer(ctx, rebind(query), handle)
+		stmt, release, err = q.prepareStmtWithQueryer(ctx, m.effectiveDialect().rebind(query), handle)
 		if err != nil {
 			return 0, WrapQueryError("PREPARE", query, args, err)
 		}
@@ -665,7 +665,7 @@ func (m *Model[T]) aggregateFloat64(ctx context.Context, function, column string
 
 		err = stmt.QueryRowContext(ctx, args...).Scan(&result)
 	} else {
-		err = handle.QueryRowContext(ctx, rebind(query), args...).Scan(&result)
+		err = handle.QueryRowContext(ctx, m.effectiveDialect().rebind(query), args...).Scan(&result)
 	}
 
 	if err != nil {
@@ -720,9 +720,9 @@ func (m *Model[T]) CountOver(ctx context.Context, column string) (map[string]int
 
 	// Build query: SELECT column, COUNT(*) OVER (PARTITION BY column) as count
 	sb.WriteString("SELECT ")
-	sb.WriteString(column)
+	sb.WriteString(sqlColumn(column))
 	sb.WriteString(", COUNT(*) OVER (PARTITION BY ")
-	sb.WriteString(column)
+	sb.WriteString(sqlColumn(column))
 	sb.WriteString(") as count FROM ")
 	sb.WriteString(q.TableName())
 
@@ -745,7 +745,7 @@ func (m *Model[T]) CountOver(ctx context.Context, column string) (map[string]int
 	if q.stmtCache != nil {
 		var stmt *sql.Stmt
 		var release func()
-		stmt, release, err = q.prepareStmtWithQueryer(ctx, rebind(query), handle)
+		stmt, release, err = q.prepareStmtWithQueryer(ctx, m.effectiveDialect().rebind(query), handle)
 		if err != nil {
 			return nil, WrapQueryError("PREPARE", query, args, err)
 		}
@@ -753,7 +753,7 @@ func (m *Model[T]) CountOver(ctx context.Context, column string) (map[string]int
 
 		rows, err = stmt.QueryContext(ctx, args...)
 	} else {
-		rows, err = handle.QueryContext(ctx, rebind(query), args...)
+		rows, err = handle.QueryContext(ctx, m.effectiveDialect().rebind(query), args...)
 	}
 
 	if err != nil {
@@ -823,14 +823,14 @@ func (m *Model[T]) buildSelectQuery() (string, []any) {
 	if len(m.distinctOn) > 0 {
 		// PostgreSQL DISTINCT ON syntax
 		sb.WriteString("DISTINCT ON (")
-		sb.WriteString(strings.Join(m.distinctOn, ", "))
+		sb.WriteString(sqlColumns(m.distinctOn, sqlColumn))
 		sb.WriteString(") ")
 	} else if m.distinct {
 		sb.WriteString("DISTINCT ")
 	}
 
 	if len(m.columns) > 0 {
-		sb.WriteString(strings.Join(m.columns, ", "))
+		sb.WriteString(sqlColumns(m.columns, sqlProjection))
 	} else {
 		if len(m.joins) > 0 {
 			sb.WriteString(tableReference(m.TableName()))
@@ -855,7 +855,7 @@ func (m *Model[T]) buildSelectQuery() (string, []any) {
 
 	if len(m.orderBys) > 0 {
 		sb.WriteString(" ORDER BY ")
-		sb.WriteString(strings.Join(m.orderBys, ", "))
+		sb.WriteString(sqlOrderBy(m.orderBys))
 	}
 
 	if m.lockMode != "" {
@@ -933,11 +933,11 @@ func (m *Model[T]) buildJoinClause(sb *strings.Builder) {
 		sb.WriteString(j.table)
 		if j.col1 != "" {
 			sb.WriteString(" ON ")
-			sb.WriteString(j.col1)
+			sb.WriteString(sqlColumn(j.col1))
 			sb.WriteByte(' ')
 			sb.WriteString(j.op)
 			sb.WriteByte(' ')
-			sb.WriteString(j.col2)
+			sb.WriteString(sqlColumn(j.col2))
 		}
 	}
 }
@@ -959,7 +959,7 @@ func (m *Model[T]) buildEntityWhereClause(sb *strings.Builder, pkVal any) []any 
 		writeWhereConditions(sb, m.GetWheres())
 		sb.WriteString(") AND ")
 	}
-	sb.WriteString(m.modelInfo.PrimaryKey)
+	sb.WriteString(sqlColumn(m.modelInfo.PrimaryKey))
 	sb.WriteString(" = ?")
 	args := make([]any, 0, len(m.args)+1)
 	args = append(args, m.GetArgs()...)
@@ -1180,7 +1180,7 @@ func (m *Model[T]) Cursor(ctx context.Context) (*Cursor[T], error) {
 	}
 
 	query, args := m.buildSelectQuery()
-	rows, err := m.queryReadRows(ctx, rebind(query), args...)
+	rows, err := m.queryReadRows(ctx, m.effectiveDialect().rebind(query), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1317,16 +1317,17 @@ func (m *Model[T]) createForLookup(ctx context.Context, entity *T) (retry bool, 
 	q.txState = state
 	defer func() {
 		p := recover()
+		cleanupCtx := context.WithoutCancel(ctx)
 		rolledBack := false
 		if err != nil || p != nil {
-			_, rbErr := m.tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT "+savepoint)
+			_, rbErr := m.tx.ExecContext(cleanupCtx, "ROLLBACK TO SAVEPOINT "+savepoint)
 			rolledBack = rbErr == nil
 			state.finish(false, rolledBack)
 			if rbErr != nil {
 				err = errors.Join(err, fmt.Errorf("%w: %v", ErrRollbackFailed, rbErr))
 			}
 		}
-		_, releaseErr := m.tx.ExecContext(ctx, "RELEASE SAVEPOINT "+savepoint)
+		_, releaseErr := m.tx.ExecContext(cleanupCtx, "RELEASE SAVEPOINT "+savepoint)
 		if releaseErr != nil {
 			err = errors.Join(err, releaseErr)
 		}
@@ -1850,7 +1851,7 @@ func (m *Model[T]) create(ctx context.Context, entity *T, insertFailed *bool) er
 	if m.stmtCache != nil {
 		var stmt *sql.Stmt
 		var release func()
-		stmt, release, err = m.prepareStmtForWrite(ctx, rebind(query))
+		stmt, release, err = m.prepareStmtForWrite(ctx, m.effectiveDialect().rebind(query))
 		if err != nil {
 			return WrapQueryError("PREPARE", query, values, err)
 		}
@@ -1858,7 +1859,7 @@ func (m *Model[T]) create(ctx context.Context, entity *T, insertFailed *bool) er
 
 		err = stmt.QueryRowContext(ctx, values...).Scan(fVal.Addr().Interface())
 	} else {
-		err = m.queryerForWrite().QueryRowContext(ctx, rebind(query), values...).Scan(fVal.Addr().Interface())
+		err = m.queryerForWrite().QueryRowContext(ctx, m.effectiveDialect().rebind(query), values...).Scan(fVal.Addr().Interface())
 	}
 
 	if err != nil {
@@ -1985,7 +1986,7 @@ func (m *Model[T]) update(ctx context.Context, entity *T, key reflect.Value) err
 			continue
 		}
 
-		sets = append(sets, field.Column+" = ?")
+		sets = append(sets, sqlColumn(field.Column)+" = ?")
 		values = append(values, fieldDatabaseValue(fieldVal))
 		writtenColumns = append(writtenColumns, field.Column)
 	}
@@ -2027,7 +2028,7 @@ func (m *Model[T]) update(ctx context.Context, entity *T, key reflect.Value) err
 	if m.stmtCache != nil {
 		var stmt *sql.Stmt
 		var release func()
-		stmt, release, err = m.prepareStmtForWrite(ctx, rebind(query))
+		stmt, release, err = m.prepareStmtForWrite(ctx, m.effectiveDialect().rebind(query))
 		if err != nil {
 			return WrapQueryError("PREPARE", query, allArgs, err)
 		}
@@ -2035,7 +2036,7 @@ func (m *Model[T]) update(ctx context.Context, entity *T, key reflect.Value) err
 
 		result, err = stmt.ExecContext(ctx, allArgs...)
 	} else {
-		result, err = m.queryerForWrite().ExecContext(ctx, rebind(query), allArgs...)
+		result, err = m.queryerForWrite().ExecContext(ctx, m.effectiveDialect().rebind(query), allArgs...)
 	}
 
 	if err != nil {
@@ -2156,7 +2157,7 @@ func (m *Model[T]) UpdateColumns(ctx context.Context, entity *T, columns ...stri
 			continue
 		}
 
-		sets = append(sets, column+" = ?")
+		sets = append(sets, sqlColumn(column)+" = ?")
 		values = append(values, fieldDatabaseValue(fieldVal))
 		writtenColumns = append(writtenColumns, column)
 	}
@@ -2186,7 +2187,7 @@ func (m *Model[T]) UpdateColumns(ctx context.Context, entity *T, columns ...stri
 	if m.stmtCache != nil {
 		var stmt *sql.Stmt
 		var release func()
-		stmt, release, err = m.prepareStmtForWrite(ctx, rebind(query))
+		stmt, release, err = m.prepareStmtForWrite(ctx, m.effectiveDialect().rebind(query))
 		if err != nil {
 			return WrapQueryError("PREPARE", query, allArgs, err)
 		}
@@ -2194,7 +2195,7 @@ func (m *Model[T]) UpdateColumns(ctx context.Context, entity *T, columns ...stri
 
 		result, err = stmt.ExecContext(ctx, allArgs...)
 	} else {
-		result, err = m.queryerForWrite().ExecContext(ctx, rebind(query), allArgs...)
+		result, err = m.queryerForWrite().ExecContext(ctx, m.effectiveDialect().rebind(query), allArgs...)
 	}
 
 	if err != nil {
@@ -2381,7 +2382,7 @@ func (m *Model[T]) Save(ctx context.Context, entity *T) error {
 	values := make([]any, 0, len(cols)+2)  // +1 for PK, +1 for optional version WHERE arg
 
 	for _, col := range cols {
-		sets = append(sets, col+" = ?")
+		sets = append(sets, sqlColumn(col)+" = ?")
 		values = append(values, fieldDatabaseValue(val.FieldByIndex(m.modelInfo.Columns[col].Index)))
 	}
 
@@ -2393,7 +2394,7 @@ func (m *Model[T]) Save(ctx context.Context, entity *T) error {
 		if loadedVersion >= maxVersionForKind(versionKind) {
 			return fmt.Errorf("zorm: %w on %s.%s (loaded=%d)", ErrVersionOverflow, m.modelInfo.TableName, vf.Column, loadedVersion)
 		}
-		sets = append(sets, vf.Column+" = "+vf.Column+" + 1")
+		sets = append(sets, sqlColumn(vf.Column)+" = "+sqlColumn(vf.Column)+" + 1")
 	}
 
 	var sb strings.Builder
@@ -2406,7 +2407,7 @@ func (m *Model[T]) Save(ctx context.Context, entity *T) error {
 
 	if hasVersion {
 		sb.WriteString(" AND ")
-		sb.WriteString(m.modelInfo.VersionField.Column)
+		sb.WriteString(sqlColumn(m.modelInfo.VersionField.Column))
 		sb.WriteString(" = ?")
 		values = append(values, loadedVersion)
 	}
@@ -2419,14 +2420,14 @@ func (m *Model[T]) Save(ctx context.Context, entity *T) error {
 	if m.stmtCache != nil {
 		var stmt *sql.Stmt
 		var release func()
-		stmt, release, err = m.prepareStmtForWrite(ctx, rebind(query))
+		stmt, release, err = m.prepareStmtForWrite(ctx, m.effectiveDialect().rebind(query))
 		if err != nil {
 			return WrapQueryError("PREPARE", query, allArgs, err)
 		}
 		defer release()
 		result, err = stmt.ExecContext(ctx, allArgs...)
 	} else {
-		result, err = m.queryerForWrite().ExecContext(ctx, rebind(query), allArgs...)
+		result, err = m.queryerForWrite().ExecContext(ctx, m.effectiveDialect().rebind(query), allArgs...)
 	}
 
 	if err != nil {
@@ -2486,7 +2487,7 @@ func (m *Model[T]) rowExists(ctx context.Context, pkVal any) (bool, error) {
 	sb.WriteString(m.TableName())
 	args := append(cteArgs, m.buildEntityWhereClause(&sb, pkVal)...)
 	sb.WriteString(" LIMIT 1")
-	row := m.queryerForWrite().QueryRowContext(ctx, rebind(sb.String()), args...)
+	row := m.queryerForWrite().QueryRowContext(ctx, m.effectiveDialect().rebind(sb.String()), args...)
 	var one int
 	switch err := row.Scan(&one); err {
 	case nil:
@@ -2589,7 +2590,7 @@ func (m *Model[T]) execDelete(ctx context.Context) error {
 	if m.stmtCache != nil {
 		var stmt *sql.Stmt
 		var release func()
-		stmt, release, err = m.prepareStmtForWrite(ctx, rebind(query))
+		stmt, release, err = m.prepareStmtForWrite(ctx, m.effectiveDialect().rebind(query))
 		if err != nil {
 			return WrapQueryError("PREPARE", query, args, err)
 		}
@@ -2597,7 +2598,7 @@ func (m *Model[T]) execDelete(ctx context.Context) error {
 
 		_, err = stmt.ExecContext(ctx, args...)
 	} else {
-		_, err = m.queryerForWrite().ExecContext(ctx, rebind(query), args...)
+		_, err = m.queryerForWrite().ExecContext(ctx, m.effectiveDialect().rebind(query), args...)
 	}
 
 	if err != nil {
@@ -2623,7 +2624,7 @@ func (m *Model[T]) Exec(ctx context.Context) (sql.Result, error) {
 		}
 		// Rebind like every other execution path, so a raw query written with ?
 		// placeholders works on PostgreSQL here as it does through Get/Print.
-		return m.queryerForWrite().ExecContext(ctx, rebind(m.rawQuery), m.rawArgs...)
+		return m.queryerForWrite().ExecContext(ctx, m.effectiveDialect().rebind(m.rawQuery), m.rawArgs...)
 	}
 	// For builder, we assume Delete or Update was called which executes immediately.
 	// But if user wants to build a custom query?
@@ -2693,7 +2694,7 @@ func putArgs(p *[]any) {
 // dialect-native placeholders directly (no second rebind walk). Results are
 // cached in bulkInsertSQLCache.
 func buildBulkInsertSQL(table, pk string, columns []string, numRows int, dialect Dialect) string {
-	cols := strings.Join(columns, ", ")
+	cols := sqlColumns(columns, sqlColumn)
 	key := bulkInsertCacheKey{table: table, cols: cols, rows: numRows, dialect: dialect, pk: pk}
 	if v, ok := bulkInsertSQLCache.Load(key); ok {
 		return v
@@ -2707,7 +2708,7 @@ func buildBulkInsertSQL(table, pk string, columns []string, numRows int, dialect
 	sb.WriteString(table)
 	sb.WriteString(" (")
 	if len(columns) == 0 {
-		sb.WriteString(pk)
+		sb.WriteString(sqlColumn(pk))
 	} else {
 		sb.WriteString(cols)
 	}
@@ -2743,7 +2744,7 @@ func buildBulkInsertSQL(table, pk string, columns []string, numRows int, dialect
 		sb.WriteByte(')')
 	}
 	sb.WriteString(" RETURNING ")
-	sb.WriteString(pk)
+	sb.WriteString(sqlColumn(pk))
 
 	out := strings.Clone(sb.String())
 	return bulkInsertSQLCache.Store(key, out)
@@ -3117,7 +3118,7 @@ func (m *Model[T]) execUpdateMany(ctx context.Context, values map[string]any, fo
 		}
 
 		setSb := GetStringBuilder()
-		setSb.WriteString(k)
+		setSb.WriteString(sqlColumn(k))
 		setSb.WriteString(" = ?")
 		sets = append(sets, setSb.String())
 		PutStringBuilder(setSb)
@@ -3141,7 +3142,7 @@ func (m *Model[T]) execUpdateMany(ctx context.Context, values map[string]any, fo
 	args = append(args, m.GetArgs()...)
 
 	query := sb.String()
-	_, err := m.queryerForWrite().ExecContext(ctx, rebind(query), args...)
+	_, err := m.queryerForWrite().ExecContext(ctx, m.effectiveDialect().rebind(query), args...)
 	if err != nil {
 		return WrapQueryError("UPDATE", query, args, err)
 	}
@@ -3258,9 +3259,9 @@ func (m *Model[T]) updateManyByKeyBatch(ctx context.Context, lookupColumn, targe
 	sb.WriteString("UPDATE ")
 	sb.WriteString(m.TableName())
 	sb.WriteString(" SET ")
-	sb.WriteString(targetColumn)
+	sb.WriteString(sqlColumn(targetColumn))
 	sb.WriteString(" = CASE ")
-	sb.WriteString(lookupColumn)
+	sb.WriteString(sqlColumn(lookupColumn))
 
 	// Build CASE WHEN clauses
 	for _, key := range keys {
@@ -3272,7 +3273,7 @@ func (m *Model[T]) updateManyByKeyBatch(ctx context.Context, lookupColumn, targe
 	// The existing column anchors PostgreSQL CASE result types when every
 	// THEN value is an otherwise untyped parameter.
 	sb.WriteString(" ELSE ")
-	sb.WriteString(targetColumn)
+	sb.WriteString(sqlColumn(targetColumn))
 	sb.WriteString(" END")
 
 	// Auto-update updated_at unless it is the explicit target.
@@ -3289,7 +3290,7 @@ func (m *Model[T]) updateManyByKeyBatch(ctx context.Context, lookupColumn, targe
 		writeWhereConditions(sb, m.GetWheres())
 		sb.WriteString(") AND ")
 	}
-	sb.WriteString(lookupColumn)
+	sb.WriteString(sqlColumn(lookupColumn))
 	sb.WriteString(" IN (")
 	writePlaceholdersWithSeparator(sb, len(lookupKeys), ", ")
 	sb.WriteString(")")
@@ -3299,7 +3300,7 @@ func (m *Model[T]) updateManyByKeyBatch(ctx context.Context, lookupColumn, targe
 	args = append(args, lookupKeys...)
 
 	query := sb.String()
-	_, err := m.queryerForWrite().ExecContext(ctx, rebind(query), args...)
+	_, err := m.queryerForWrite().ExecContext(ctx, m.effectiveDialect().rebind(query), args...)
 	if err != nil {
 		return WrapQueryError("UPDATE", query, args, err)
 	}

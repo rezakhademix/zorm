@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // sbPool is a sync.Pool for strings.Builder to reduce allocations.
@@ -446,7 +447,7 @@ func parseFields(typ reflect.Type, info *ModelInfo, indexPrefix []int) {
 		}
 
 		// Handle Embedded Structs
-		if field.Anonymous && field.Type.Kind() == reflect.Struct {
+		if field.Anonymous && isRelationStruct(field.Type) && !implementsSQLValue(field.Type) {
 			if field.Tag.Get("zorm") == "-" {
 				continue
 			}
@@ -726,6 +727,13 @@ func detachRawBytes(value reflect.Value) {
 	value.SetBytes(bytes.Clone(value.Bytes()))
 }
 
+func implementsSQLValue(t reflect.Type) bool {
+	return t.Implements(reflect.TypeFor[sql.Scanner]()) ||
+		reflect.PointerTo(t).Implements(reflect.TypeFor[sql.Scanner]()) ||
+		t.Implements(reflect.TypeFor[driver.Valuer]()) ||
+		reflect.PointerTo(t).Implements(reflect.TypeFor[driver.Valuer]())
+}
+
 // isRelationField reports whether t represents a relation field that should be
 // excluded from database queries. Relation fields are:
 //   - Pointers to structs (e.g., *Branch) except *time.Time
@@ -733,10 +741,7 @@ func detachRawBytes(value reflect.Value) {
 func isRelationField(t reflect.Type) bool {
 	// Scanner and Valuer implementations describe database values, even when
 	// their underlying type would otherwise look like a relation.
-	if t.Implements(reflect.TypeFor[sql.Scanner]()) ||
-		reflect.PointerTo(t).Implements(reflect.TypeFor[sql.Scanner]()) ||
-		t.Implements(reflect.TypeFor[driver.Valuer]()) ||
-		reflect.PointerTo(t).Implements(reflect.TypeFor[driver.Valuer]()) {
+	if implementsSQLValue(t) {
 		return false
 	}
 	switch t.Kind() {
@@ -772,39 +777,28 @@ func ToSnakeCase(s string) string {
 	defer PutStringBuilder(sb)
 	sb.Grow(len(s) + 5) // Pre-allocate some space
 
-	for i, r := range s {
+	var prev rune
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
 		if i > 0 {
-			// If current is upper
-			if unicode.IsUpper(r) {
-				// Check previous char
-				prev := rune(s[i-1])
-				// If previous was lower, we definitely need underscore (e.g. aB -> a_b)
-				if unicode.IsLower(prev) {
+			switch {
+			case unicode.IsUpper(r):
+				if unicode.IsLower(prev) || unicode.IsDigit(prev) {
 					sb.WriteByte('_')
 				} else if unicode.IsUpper(prev) {
-					// If previous was upper, we might need underscore if next is lower
-					// e.g. HTTPClient -> HTTP_Client (at 'C')
-					// We want http_client.
-					// So if current is upper, and next is lower, and previous is upper -> underscore before current.
-					if i+1 < len(s) {
-						next := rune(s[i+1])
-						if unicode.IsLower(next) {
-							sb.WriteByte('_')
-						}
+					// Split an acronym from the next word (HTTPClient, URLÉtat).
+					next, _ := utf8.DecodeRuneInString(s[i+size:])
+					if unicode.IsLower(next) {
+						sb.WriteByte('_')
 					}
-				} else if unicode.IsDigit(prev) {
-					// 1A -> 1_a
-					sb.WriteByte('_')
 				}
-			} else if unicode.IsDigit(r) {
-				// a1 -> a_1
-				prev := rune(s[i-1])
-				if !unicode.IsDigit(prev) {
-					sb.WriteByte('_')
-				}
+			case unicode.IsDigit(r) && !unicode.IsDigit(prev):
+				sb.WriteByte('_')
 			}
 		}
 		sb.WriteRune(unicode.ToLower(r))
+		prev = r
+		i += size
 	}
 
 	converted := sb.String()

@@ -30,8 +30,8 @@ func TestWrapQueryError_SQLState(t *testing.T) {
 		{"undefined table", "42P01", ErrTableNotFound},
 		{"syntax error", "42601", ErrInvalidSyntax},
 		{"connection class", "08004", ErrConnectionFailed},
-		{"transaction class", "40003", ErrTransactionDeadlock},
-		{"syntax class", "42501", ErrInvalidSyntax},
+		{"transaction class", "40003", nil},
+		{"syntax class", "42501", nil},
 		{"unknown code", "XX000", nil},
 	}
 
@@ -480,6 +480,24 @@ func TestSentinelErrors(t *testing.T) {
 			}
 			if se.err.Error() == "" {
 				t.Errorf("%s.Error() should not be empty", se.name)
+			}
+		})
+	}
+}
+
+func TestSQLStateClassDoesNotImplySpecificFailure(t *testing.T) {
+	for _, code := range []string{"23P01", "23000", "23001", "40003", "40002", "40000", "42501", "42702"} {
+		t.Run(code, func(t *testing.T) {
+			original := &pgconn.PgError{Code: code, Message: "duplicate key deadlock syntax error"}
+			err := WrapQueryError("INSERT", "test", nil, fmt.Errorf("driver: %w", original))
+			if !errors.Is(err, original) || getSQLState(err) != code {
+				t.Errorf("lost driver error: %v", err)
+			}
+			if IsDuplicateKey(err) || IsDeadlock(err) || IsSerializationFailure(err) || errors.Is(err, ErrInvalidSyntax) {
+				t.Errorf("incorrect classification: %v", err)
+			}
+			if IsConstraintViolation(err) != strings.HasPrefix(code, "23") {
+				t.Errorf("wrong constraint class: %v", err)
 			}
 		})
 	}

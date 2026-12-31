@@ -211,3 +211,43 @@ func TestWithCallback_NoLimitUnaffected(t *testing.T) {
 		t.Errorf("expected 3 and 2 posts, got %d and %d", len(users[0].Posts), len(users[1].Posts))
 	}
 }
+
+type rankedParent struct {
+	ID    int
+	Posts []*rankedPost
+}
+
+func (rankedParent) TableName() string { return "rl_users" }
+func (rankedParent) PostsRelation() HasMany[rankedPost] {
+	return HasMany[rankedPost]{ForeignKey: "user_id"}
+}
+
+type rankedPost struct {
+	ID, UserID, ZormRowNum int
+}
+
+func (rankedPost) TableName() string { return "rl_posts" }
+
+func TestWithCallback_LimitWithRankColumn(t *testing.T) {
+	db := setupRelationLimitDB(t)
+	if _, err := db.Exec("ALTER TABLE rl_posts ADD COLUMN zorm_row_num INTEGER DEFAULT 0; UPDATE rl_posts SET zorm_row_num=999 WHERE user_id=1"); err != nil {
+		t.Fatal(err)
+	}
+	for _, limit := range []int{1, 2} {
+		parents, err := New[rankedParent]().SetDB(db).OrderBy("id", "ASC").WithCallback("Posts", func(q *Model[rankedPost]) { q.OrderBy("id", "DESC").Limit(limit) }).Get(context.Background())
+		if err != nil || len(parents) != 2 {
+			t.Fatalf("parents=%v, err=%v", parents, err)
+		}
+		for i, p := range parents {
+			if len(p.Posts) != limit {
+				t.Errorf("parent %d got %d posts, want %d", p.ID, len(p.Posts), limit)
+				continue
+			}
+			for j, post := range p.Posts {
+				if post.ID != []int{3, 5}[i]-j || post.ZormRowNum != []int{999, 0}[i] {
+					t.Errorf("wrong order or overwritten rank: %+v", post)
+				}
+			}
+		}
+	}
+}

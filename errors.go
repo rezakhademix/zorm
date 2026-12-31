@@ -372,18 +372,10 @@ func wrapBySQLState(operation, query string, args []any, err error, sqlState str
 	case pgSyntaxError:
 		sentinelErr = ErrInvalidSyntax
 	default:
-		// Check class prefix for broader categorization
-		if len(sqlState) >= 2 {
-			switch sqlState[:2] {
-			case "23": // Integrity Constraint Violation class
-				sentinelErr = ErrDuplicateKey // Generic constraint error
-			case "08": // Connection Exception class
-				sentinelErr = ErrConnectionFailed
-			case "40": // Transaction Rollback class
-				sentinelErr = ErrTransactionDeadlock
-			case "42": // Syntax Error or Access Rule Violation class
-				sentinelErr = ErrInvalidSyntax
-			}
+		// Only the connection sentinel describes an entire SQLSTATE class.
+		// Other classes include unrelated failures with different retry semantics.
+		if strings.HasPrefix(sqlState, "08") {
+			sentinelErr = ErrConnectionFailed
 		}
 	}
 
@@ -562,7 +554,8 @@ func IsConstraintViolation(err error) bool {
 	return errors.Is(err, ErrDuplicateKey) ||
 		errors.Is(err, ErrForeignKey) ||
 		errors.Is(err, ErrNotNullViolation) ||
-		errors.Is(err, ErrCheckViolation)
+		errors.Is(err, ErrCheckViolation) ||
+		strings.HasPrefix(getSQLState(err), "23")
 }
 
 // IsDuplicateKey checks if the error is a duplicate key violation.

@@ -147,10 +147,13 @@ func (c *StmtCache) putLocked(shard *stmtCacheShard, query string, stmt *sql.Stm
 	if c.closed.Load() {
 		return nil
 	}
-	// If entry already exists, update it?
-	// It's tricky to update an existing entry safely if it's in use.
-	// We should evict the old one and add new one.
 	if entry, exists := shard.items[query]; exists {
+		// Keep all borrowers on the same refcount. Evicting this entry
+		// would close the very statement we are putting back.
+		if entry.stmt == stmt {
+			shard.lruList.MoveToFront(entry.element)
+			return entry
+		}
 		c.evictEntry(shard, entry)
 	}
 
