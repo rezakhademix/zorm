@@ -274,3 +274,65 @@ func TestTrackingTransaction_PartialWriteCannotReuseForeignBaseline(t *testing.T
 		t.Errorf("partial write changed unwritten data: name=%q, value=%d", name, value)
 	}
 }
+
+func TestTrackingTransaction_RollbackRespectsCleanup(t *testing.T) {
+	for _, cleanup := range []string{"close", "clear", "open"} {
+		for _, op := range []string{"Save", "Update", "UpdateColumns"} {
+			t.Run(cleanup+"/"+op, func(t *testing.T) {
+				db := setupSaveDB(t)
+				defer db.Close()
+				scope := NewTrackingScope()
+				defer scope.Close()
+				ctx := context.Background()
+				model := New[saveVersionedItem]().SetDB(db)
+				entity, err := model.WithTrackingScope(scope).Find(ctx, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer ClearOriginals(entity)
+				abort := errors.New("abort")
+				entity.Name = "pending"
+				err = model.Transaction(ctx, func(tx *Tx) error {
+					q := model.WithTx(tx)
+					var writeErr error
+					switch op {
+					case "Save":
+						writeErr = q.Save(ctx, entity)
+					case "Update":
+						writeErr = q.Update(ctx, entity)
+					case "UpdateColumns":
+						writeErr = q.UpdateColumns(ctx, entity, "name")
+					}
+					if writeErr != nil {
+						return writeErr
+					}
+					switch cleanup {
+					case "close":
+						scope.Close()
+					case "clear":
+						ClearOriginals(entity)
+					}
+					return abort
+				})
+				if !errors.Is(err, abort) {
+					t.Fatal(err)
+				}
+				if entity.Version != 1 {
+					t.Errorf("rollback version=%d", entity.Version)
+				}
+				if cleanup == "open" {
+					if GetOriginal(entity, "name") != "A" {
+						t.Error("original baseline lost")
+					}
+					scope.Close()
+				}
+				if IsTracked(entity) {
+					t.Error("rollback recreated cleared baseline")
+				}
+				if err := model.Save(ctx, entity); !errors.Is(err, ErrSaveUntracked) {
+					t.Errorf("Save after cleanup: %v", err)
+				}
+			})
+		}
+	}
+}

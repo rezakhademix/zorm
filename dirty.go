@@ -389,6 +389,19 @@ func (t *lruTracker) BindTransaction(key entityKey, entity any, tx *sql.Tx) {
 	}
 }
 
+// Restore only an existing baseline. Checking and replacing under one lock
+// prevents rollback from undoing scope closure, explicit cleanup or eviction.
+func (t *lruTracker) restoreBaseline(key entityKey, ref entityRef, originals map[string]any, tx *sql.Tx) {
+	shard := t.getShard(key.address)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	if entry := shard.items[key]; entry != nil && entry.ref == ref {
+		entry.originals = originals
+		entry.tx = tx
+		shard.lruList.MoveToFront(entry.element)
+	}
+}
+
 // Delete removes tracking data for an entity.
 func (t *lruTracker) Delete(key entityKey) {
 	t.deleteMatching(key, nil)
@@ -618,8 +631,7 @@ func rememberEntityOriginals[T any](entity *T, modelInfo *ModelInfo, tx *sql.Tx,
 			ClearOriginals(entity)
 			return
 		}
-		globalTracker.Load().Store(key, originals, ref)
-		globalTracker.Load().BindTransaction(key, entity, originalTx)
+		globalTracker.Load().restoreBaseline(key, ref, originals, originalTx)
 		if field := modelInfo.VersionField; field != nil {
 			if version, ok := originals[field.Column]; ok {
 				reflect.ValueOf(entity).Elem().FieldByIndex(field.Index).Set(reflect.ValueOf(version))

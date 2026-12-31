@@ -251,7 +251,7 @@ func (m *Model[T]) addWhere(typ string, query any, args ...any) *Model[T] {
 				m.buildErr = fmt.Errorf("Where map: invalid column name %q: %w", k, err)
 				return m
 			}
-			m.wheres = append(m.wheres, typ+" "+k+" = ?")
+			m.wheres = append(m.wheres, typ+" "+sqlColumn(k)+" = ?")
 			m.args = append(m.args, conditionMap[k])
 		}
 		return m
@@ -280,7 +280,7 @@ func (m *Model[T]) addWhere(typ string, query any, args ...any) *Model[T] {
 					m.buildErr = fmt.Errorf("Where struct: invalid column name %q: %w", field.Column, err)
 					return m
 				}
-				m.wheres = append(m.wheres, typ+" "+field.Column+" = ?")
+				m.wheres = append(m.wheres, typ+" "+sqlColumn(field.Column)+" = ?")
 				m.args = append(m.args, fieldDatabaseValue(fVal))
 			}
 		}
@@ -337,7 +337,7 @@ func buildWhereComparison(query string) (string, error) {
 			return "", fmt.Errorf("%w: invalid column comparison %q", ErrInvalidColumnName, query)
 		}
 	}
-	return parts[0] + " " + operator + " ?", nil
+	return sqlColumn(parts[0]) + " " + operator + " ?", nil
 }
 
 // writeWhereConditions renders predicates without a connector on the first
@@ -380,7 +380,7 @@ func (m *Model[T]) WhereNull(column string) *Model[T] {
 		m.buildErr = fmt.Errorf("zorm: WhereNull: invalid column %q: %w", column, err)
 		return m
 	}
-	m.wheres = append(m.wheres, "AND "+column+" IS NULL")
+	m.wheres = append(m.wheres, "AND "+sqlColumn(column)+" IS NULL")
 	return m
 }
 
@@ -396,7 +396,7 @@ func (m *Model[T]) OrWhereNull(column string) *Model[T] {
 		m.buildErr = fmt.Errorf("zorm: OrWhereNull: invalid column %q: %w", column, err)
 		return m
 	}
-	m.wheres = append(m.wheres, "OR "+column+" IS NULL")
+	m.wheres = append(m.wheres, "OR "+sqlColumn(column)+" IS NULL")
 	return m
 }
 
@@ -412,7 +412,7 @@ func (m *Model[T]) WhereNotNull(column string) *Model[T] {
 		m.buildErr = fmt.Errorf("zorm: WhereNotNull: invalid column %q: %w", column, err)
 		return m
 	}
-	m.wheres = append(m.wheres, "AND "+column+" IS NOT NULL")
+	m.wheres = append(m.wheres, "AND "+sqlColumn(column)+" IS NOT NULL")
 	return m
 }
 
@@ -428,7 +428,7 @@ func (m *Model[T]) OrWhereNotNull(column string) *Model[T] {
 		m.buildErr = fmt.Errorf("zorm: OrWhereNotNull: invalid column %q: %w", column, err)
 		return m
 	}
-	m.wheres = append(m.wheres, "OR "+column+" IS NOT NULL")
+	m.wheres = append(m.wheres, "OR "+sqlColumn(column)+" IS NOT NULL")
 	return m
 }
 
@@ -698,7 +698,7 @@ func (m *Model[T]) GroupBy(columns ...string) *Model[T] {
 			m.buildErr = fmt.Errorf("zorm: GroupBy: invalid column %q: %w", col, err)
 			return m
 		}
-		m.groupBys = append(m.groupBys, col)
+		m.groupBys = append(m.groupBys, sqlColumn(col))
 	}
 	return m
 }
@@ -712,7 +712,7 @@ func (m *Model[T]) GroupByRollup(columns ...string) *Model[T] {
 			m.buildErr = fmt.Errorf("zorm: GroupByRollup: invalid column %q: %w", col, err)
 			return m
 		}
-		validCols = append(validCols, col)
+		validCols = append(validCols, sqlColumn(col))
 	}
 	if len(validCols) > 0 {
 		sb := GetStringBuilder()
@@ -734,7 +734,7 @@ func (m *Model[T]) GroupByCube(columns ...string) *Model[T] {
 			m.buildErr = fmt.Errorf("zorm: GroupByCube: invalid column %q: %w", col, err)
 			return m
 		}
-		validCols = append(validCols, col)
+		validCols = append(validCols, sqlColumn(col))
 	}
 	if len(validCols) > 0 {
 		sb := GetStringBuilder()
@@ -763,7 +763,7 @@ func (m *Model[T]) GroupByGroupingSets(sets ...[]string) *Model[T] {
 					m.buildErr = fmt.Errorf("zorm: GroupByGroupingSets: invalid column %q: %w", col, err)
 					return m
 				}
-				validCols = append(validCols, col)
+				validCols = append(validCols, sqlColumn(col))
 			}
 			if len(validCols) > 0 {
 				setSb := GetStringBuilder()
@@ -819,13 +819,34 @@ func normalizeHaving(query string, argCount int) string {
 		return query
 	}
 	trimmed := strings.TrimSpace(query)
-	upper := strings.ToUpper(trimmed)
-	for _, op := range []string{"=", ">", "<", "LIKE", "ILIKE", "IS", "IN"} {
-		if strings.HasSuffix(upper, op) {
+	// Match word operators as tokens. Identifiers like origin and axis
+	// happen to end with IN and IS.
+	fields := strings.Fields(trimmed)
+	if len(fields) > 1 {
+		last := fields[len(fields)-1]
+		if len(fields) == 2 || len(fields) == 3 && (strings.EqualFold(fields[1], "IS") || strings.EqualFold(fields[1], "NOT")) {
+			trimmed = sqlColumn(fields[0]) + trimmed[len(fields[0]):]
+		}
+		switch strings.ToUpper(last) {
+		case "IN":
+			var sb strings.Builder
+			sb.WriteString(trimmed)
+			sb.WriteString(" (")
+			writePlaceholders(&sb, argCount)
+			sb.WriteByte(')')
+			return sb.String()
+		case "LIKE", "ILIKE", "IS":
 			return trimmed + " ?"
+		case "NOT":
+			if strings.EqualFold(fields[len(fields)-2], "IS") {
+				return trimmed + " ?"
+			}
 		}
 	}
-	return trimmed + " = ?"
+	if strings.HasSuffix(trimmed, "=") || strings.HasSuffix(trimmed, ">") || strings.HasSuffix(trimmed, "<") {
+		return trimmed + " ?"
+	}
+	return sqlColumn(trimmed) + " = ?"
 }
 
 // writeHavingClause keeps each chained expression subject to every other clause.
@@ -1091,7 +1112,7 @@ func (m *Model[T]) applyWhereHas(retVals []reflect.Value, subQuery any, relation
 	scopeTables := []string{relatedReference}
 	switch rel.RelationType() {
 	case RelationHasOne, RelationHasMany:
-		correlation = relatedReference + "." + foreignKey + " = " + whereHasOuterReferenceMarker + "." + localKey
+		correlation = relatedReference + "." + sqlColumn(foreignKey) + " = " + whereHasOuterReferenceMarker + "." + sqlColumn(localKey)
 	case RelationBelongsTo:
 		foreignKey = configString("ForeignKey")
 		if foreignKey == "" {
@@ -1101,7 +1122,7 @@ func (m *Model[T]) applyWhereHas(retVals []reflect.Value, subQuery any, relation
 		if ownerKey == "" {
 			ownerKey = relatedInfo.PrimaryKey
 		}
-		correlation = relatedReference + "." + ownerKey + " = " + whereHasOuterReferenceMarker + "." + foreignKey
+		correlation = relatedReference + "." + sqlColumn(ownerKey) + " = " + whereHasOuterReferenceMarker + "." + sqlColumn(foreignKey)
 	case RelationBelongsToMany:
 		pivot := configString("PivotTable")
 		relatedKey := configString("RelatedKey")
@@ -1123,7 +1144,7 @@ func (m *Model[T]) applyWhereHas(retVals []reflect.Value, subQuery any, relation
 			pivotAlias += "_"
 		}
 		scopeTables = append(scopeTables, pivotAlias)
-		correlation = "EXISTS (SELECT 1 FROM " + pivot + " AS " + pivotAlias + " WHERE " + pivotAlias + "." + foreignKey + " = " + whereHasOuterReferenceMarker + "." + localKey + " AND " + pivotAlias + "." + relatedKey + " = " + relatedReference + "." + relatedPK + ")"
+		correlation = "EXISTS (SELECT 1 FROM " + pivot + " AS " + pivotAlias + " WHERE " + pivotAlias + "." + sqlColumn(foreignKey) + " = " + whereHasOuterReferenceMarker + "." + sqlColumn(localKey) + " AND " + pivotAlias + "." + sqlColumn(relatedKey) + " = " + relatedReference + "." + sqlColumn(relatedPK) + ")"
 	case RelationMorphOne, RelationMorphMany:
 		id, kind := configString("ID"), configString("Type")
 		if err := validateColumnIdentifier(id); err != nil {
@@ -1134,7 +1155,7 @@ func (m *Model[T]) applyWhereHas(retVals []reflect.Value, subQuery any, relation
 			m.buildErr = err
 			return m
 		}
-		correlation = relatedReference + "." + id + " = " + whereHasOuterReferenceMarker + "." + m.modelInfo.PrimaryKey + " AND " + relatedReference + "." + kind + " = ?"
+		correlation = relatedReference + "." + sqlColumn(id) + " = " + whereHasOuterReferenceMarker + "." + sqlColumn(m.modelInfo.PrimaryKey) + " AND " + relatedReference + "." + sqlColumn(kind) + " = ?"
 		relationArgs = append(relationArgs, m.modelInfo.MorphType)
 	default:
 		m.buildErr = ErrInvalidRelation
@@ -1476,7 +1497,7 @@ func (m *Model[T]) WhereFullText(column, searchText string) *Model[T] {
 
 	sb := GetStringBuilder()
 	sb.WriteString("AND to_tsvector('english', ")
-	sb.WriteString(column)
+	sb.WriteString(sqlColumn(column))
 	sb.WriteString(") @@ plainto_tsquery('english', ?)")
 	m.wheres = append(m.wheres, sb.String())
 	PutStringBuilder(sb)
@@ -1502,7 +1523,7 @@ func (m *Model[T]) WhereFullTextWithConfig(column, searchText, config string) *M
 	sb.WriteString("AND to_tsvector('")
 	sb.WriteString(config)
 	sb.WriteString("', ")
-	sb.WriteString(column)
+	sb.WriteString(sqlColumn(column))
 	sb.WriteString(") @@ plainto_tsquery('")
 	sb.WriteString(config)
 	sb.WriteString("', ?)")
@@ -1525,7 +1546,7 @@ func (m *Model[T]) WhereTsVector(tsvectorColumn, tsquery string) *Model[T] {
 
 	sb := GetStringBuilder()
 	sb.WriteString("AND ")
-	sb.WriteString(tsvectorColumn)
+	sb.WriteString(sqlColumn(tsvectorColumn))
 	sb.WriteString(" @@ to_tsquery('english', ?)")
 	m.wheres = append(m.wheres, sb.String())
 	PutStringBuilder(sb)
@@ -1547,7 +1568,7 @@ func (m *Model[T]) WherePhraseSearch(column, phrase string) *Model[T] {
 
 	sb := GetStringBuilder()
 	sb.WriteString("AND to_tsvector('english', ")
-	sb.WriteString(column)
+	sb.WriteString(sqlColumn(column))
 	sb.WriteString(") @@ phraseto_tsquery('english', ?)")
 	m.wheres = append(m.wheres, sb.String())
 	PutStringBuilder(sb)
@@ -1596,7 +1617,7 @@ func (m *Model[T]) Print() (string, []any) {
 		query, args = m.buildSelectQuery()
 	}
 
-	return rebind(query), args
+	return m.effectiveDialect().rebind(query), args
 }
 
 // Exclude excludes columns from Update and Save operations.
@@ -1625,6 +1646,7 @@ func (m *Model[T]) Exclude(columns ...string) *Model[T] {
 //   - single-quoted strings: 'text', with ” as an in-string escape
 //   - PostgreSQL escape strings: E'text', with backslash escapes
 //   - double-quoted identifiers: "col", with "" as an in-string escape
+//   - SQLite backtick and bracket identifiers
 //   - dollar-quoted strings: $$body$$ and $tag$body$tag$
 //   - line comments: -- to end of line
 //   - block comments: /* ... */, with Postgres-style nesting
@@ -1637,7 +1659,7 @@ func (m *Model[T]) Exclude(columns ...string) *Model[T] {
 //   - `?&`  → emitted verbatim (JSON "all keys exist" operator)
 //
 // Every other unquoted `?` is replaced with `$N` where N is a running counter.
-func rebind(query string) string {
+func (dialect Dialect) rebind(query string) string {
 	sb := GetStringBuilder()
 	defer PutStringBuilder(sb)
 	sb.Grow(len(query) + 16)
@@ -1674,22 +1696,25 @@ func rebind(query string) string {
 				sb.WriteByte(query[i])
 				i++
 			}
-		case c == '"':
-			sb.WriteByte('"')
+		case c == '"' || dialect == DialectSQLite && (c == '`' || c == '['):
+			end := c
+			if c == '[' {
+				end = ']'
+			}
+			sb.WriteByte(c)
 			i++
 			for i < len(query) {
-				if query[i] == '"' {
-					sb.WriteByte('"')
-					i++
-					if i < len(query) && query[i] == '"' {
-						sb.WriteByte('"')
+				b := query[i]
+				sb.WriteByte(b)
+				i++
+				if b == end {
+					if end != ']' && i < len(query) && query[i] == end {
+						sb.WriteByte(end)
 						i++
 						continue
 					}
 					break
 				}
-				sb.WriteByte(query[i])
-				i++
 			}
 		case c == '$' && i+1 < len(query) && isDollarQuoteStart(query, i):
 			tag := dollarQuoteTag(query, i)
@@ -1764,7 +1789,8 @@ func rebind(query string) string {
 // string opener: `$$` or `$tag$` where tag matches [A-Za-z_][A-Za-z_0-9]*.
 // It returns false for bare `$N` placeholder references.
 func isDollarQuoteStart(query string, i int) bool {
-	if query[i] != '$' {
+	// PostgreSQL permits dollar signs within unquoted identifiers.
+	if query[i] != '$' || i > 0 && (isIdentCont(query[i-1]) || query[i-1] == '$' || query[i-1] >= 0x80) {
 		return false
 	}
 	j := i + 1

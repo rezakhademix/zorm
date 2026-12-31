@@ -988,9 +988,9 @@ func (m *Model[T]) loadBelongsToMany(ctx context.Context, results []*T, relConfi
 	// SELECT foreign_key, related_key FROM pivot_table WHERE foreign_key IN (...)
 	var pivotSb strings.Builder
 	pivotSb.WriteString("SELECT ")
-	pivotSb.WriteString(foreignKey)
+	pivotSb.WriteString(sqlColumn(foreignKey))
 	pivotSb.WriteString(", ")
-	pivotSb.WriteString(relatedKey)
+	pivotSb.WriteString(sqlColumn(relatedKey))
 	pivotSb.WriteString(" FROM ")
 	pivotSb.WriteString(pivotTable)
 	pivotSb.WriteString(" WHERE ")
@@ -1000,7 +1000,7 @@ func (m *Model[T]) loadBelongsToMany(ctx context.Context, results []*T, relConfi
 	}
 	pivotSb.WriteString(inFrag)
 
-	rows, err := m.queryReadRows(ctx, rebind(pivotSb.String()), args...)
+	rows, err := m.queryReadRows(ctx, m.effectiveDialect().rebind(pivotSb.String()), args...)
 	if err != nil {
 		return err
 	}
@@ -1386,14 +1386,14 @@ func extractRelationConstraints(rel Relation, callback any, ctx context.Context,
 // whereBody is the WHERE clause without the keyword, already carrying the IN
 // fragment and any callback conditions.
 func buildRelationQuery(cols, table, whereBody, partitionKey string, constraints *relationConstraints) string {
-	selectList := cols
-	if selectList == "" {
-		selectList = "*"
+	selectList := "*"
+	if cols != "" {
+		selectList = sqlColumns(strings.Split(cols, ","), sqlProjection)
 	}
 
 	var orderBy string
 	if constraints != nil && len(constraints.orderBys) > 0 {
-		orderBy = " ORDER BY " + strings.Join(constraints.orderBys, ", ")
+		orderBy = " ORDER BY " + sqlOrderBy(constraints.orderBys)
 	}
 
 	var sb strings.Builder
@@ -1409,18 +1409,20 @@ func buildRelationQuery(cols, table, whereBody, partitionKey string, constraints
 		return sb.String()
 	}
 
+	// A colon cannot occur in a zorm column identifier, even when selecting *.
+	const rank = `"zorm:row_num"`
 	sb.WriteString("SELECT * FROM (SELECT ")
 	sb.WriteString(selectList)
 	sb.WriteString(", ROW_NUMBER() OVER (PARTITION BY ")
-	sb.WriteString(partitionKey)
+	sb.WriteString(sqlColumn(partitionKey))
 	sb.WriteString(orderBy)
-	sb.WriteString(") AS zorm_row_num FROM ")
+	sb.WriteString(") AS " + rank + " FROM ")
 	sb.WriteString(table)
 	sb.WriteString(" WHERE ")
 	sb.WriteString(whereBody)
-	sb.WriteString(") AS zorm_ranked WHERE zorm_row_num <= ")
+	sb.WriteString(") AS zorm_ranked WHERE " + rank + " <= ")
 	sb.WriteString(strconv.Itoa(constraints.limit))
-	sb.WriteString(" ORDER BY zorm_row_num")
+	sb.WriteString(" ORDER BY " + rank)
 	return sb.String()
 }
 
@@ -1457,7 +1459,7 @@ func (m *Model[T]) loadRelationQuery(ctx context.Context, relatedInfo *ModelInfo
 
 	query := buildRelationQuery(cols, table, where.String(), key, constraints)
 
-	rows, err := m.queryReadRows(ctx, rebind(query), args...)
+	rows, err := m.queryReadRows(ctx, m.effectiveDialect().rebind(query), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1540,7 +1542,7 @@ func (m *Model[T]) loadMorphOneOrMany(ctx context.Context, results []*T, relConf
 	}
 
 	var where strings.Builder
-	where.WriteString(typeColumn)
+	where.WriteString(sqlColumn(typeColumn))
 	where.WriteString(" = ? AND ")
 	where.WriteString(inFrag)
 
@@ -1562,7 +1564,7 @@ func (m *Model[T]) loadMorphOneOrMany(ctx context.Context, results []*T, relConf
 	query := buildRelationQuery(cols, tableName, where.String(), idColumn, constraints)
 
 	// Execute
-	rows, err := m.queryReadRows(ctx, rebind(query), args...)
+	rows, err := m.queryReadRows(ctx, m.effectiveDialect().rebind(query), args...)
 	if err != nil {
 		return err
 	}
@@ -2024,9 +2026,9 @@ func (m *Model[T]) loadBelongsToManyDynamic(ctx context.Context, results []any, 
 	// Query Pivot Table
 	var pivotSb strings.Builder
 	pivotSb.WriteString("SELECT ")
-	pivotSb.WriteString(foreignKey)
+	pivotSb.WriteString(sqlColumn(foreignKey))
 	pivotSb.WriteString(", ")
-	pivotSb.WriteString(relatedKey)
+	pivotSb.WriteString(sqlColumn(relatedKey))
 	pivotSb.WriteString(" FROM ")
 	pivotSb.WriteString(pivotTable)
 	pivotSb.WriteString(" WHERE ")
@@ -2036,7 +2038,7 @@ func (m *Model[T]) loadBelongsToManyDynamic(ctx context.Context, results []any, 
 	}
 	pivotSb.WriteString(inFrag)
 
-	rows, err := m.queryReadRows(ctx, rebind(pivotSb.String()), args...)
+	rows, err := m.queryReadRows(ctx, m.effectiveDialect().rebind(pivotSb.String()), args...)
 	if err != nil {
 		return err
 	}
@@ -2219,7 +2221,7 @@ func (m *Model[T]) loadMorphOneOrManyDynamic(ctx context.Context, results []any,
 		return err
 	}
 	var where strings.Builder
-	where.WriteString(typeColumn + " = ? AND " + inFrag)
+	where.WriteString(sqlColumn(typeColumn) + " = ? AND " + inFrag)
 	args := append([]any{parentType}, inArgs...)
 	if constraints != nil {
 		if len(constraints.wheres) > 0 {
@@ -2230,7 +2232,7 @@ func (m *Model[T]) loadMorphOneOrManyDynamic(ctx context.Context, results []any,
 		args = append(args, constraints.args...)
 	}
 	query := buildRelationQuery(cols, tableName, where.String(), idColumn, constraints)
-	rows, err := m.queryReadRows(ctx, rebind(query), args...)
+	rows, err := m.queryReadRows(ctx, m.effectiveDialect().rebind(query), args...)
 	if err != nil {
 		return err
 	}
@@ -2406,7 +2408,7 @@ func (m *Model[T]) Attach(ctx context.Context, entity *T, relation string, ids [
 		return fmt.Errorf("zorm: %w: Attach column count %d exceeds parameter limit %d", ErrInvalidModel, len(cols), maxParams)
 	}
 	batchSize := maxParams / len(cols)
-	prefix := "INSERT INTO " + pivotTable + " (" + strings.Join(cols, ", ") + ") VALUES "
+	prefix := "INSERT INTO " + pivotTable + " (" + sqlColumns(cols, sqlColumn) + ") VALUES "
 	rowPlaceholders := "(" + strings.TrimSuffix(strings.Repeat("?,", len(cols)), ",") + ")"
 
 	// Pivot inserts are writes: always route to the primary.
@@ -2430,7 +2432,7 @@ func (m *Model[T]) Attach(ctx context.Context, entity *T, relation string, ids [
 					args = append(args, data[col])
 				}
 			}
-			if _, err := q.queryerForWrite().ExecContext(ctx, rebind(sb.String()), args...); err != nil {
+			if _, err := q.queryerForWrite().ExecContext(ctx, m.effectiveDialect().rebind(sb.String()), args...); err != nil {
 				return err
 			}
 		}
@@ -2530,7 +2532,7 @@ func (m *Model[T]) Detach(ctx context.Context, entity *T, relation string, ids [
 	sb.WriteString("DELETE FROM ")
 	sb.WriteString(pivotTable)
 	sb.WriteString(" WHERE ")
-	sb.WriteString(foreignKey)
+	sb.WriteString(sqlColumn(foreignKey))
 	sb.WriteString(" = ?")
 	args := []any{parentID}
 
@@ -2555,7 +2557,7 @@ func (m *Model[T]) Detach(ctx context.Context, entity *T, relation string, ids [
 	if err := m.validateDatabase(true); err != nil {
 		return err
 	}
-	_, err = m.queryerForWrite().ExecContext(ctx, rebind(sb.String()), args...)
+	_, err = m.queryerForWrite().ExecContext(ctx, m.effectiveDialect().rebind(sb.String()), args...)
 	return err
 }
 
@@ -2673,8 +2675,8 @@ func (m *Model[T]) syncPivot(ctx context.Context, entity *T, relation string, id
 		if err := validateColumnIdentifier(localKey); err != nil {
 			return err
 		}
-		query := "SELECT " + localKey + " FROM " + m.TableName() + " WHERE " + localKey + " = ? FOR UPDATE"
-		if _, err := m.queryerForWrite().ExecContext(ctx, rebind(query), parentID); err != nil {
+		query := "SELECT " + sqlColumn(localKey) + " FROM " + m.TableName() + " WHERE " + sqlColumn(localKey) + " = ? FOR UPDATE"
+		if _, err := m.queryerForWrite().ExecContext(ctx, m.effectiveDialect().rebind(query), parentID); err != nil {
 			return err
 		}
 	}
@@ -2682,16 +2684,16 @@ func (m *Model[T]) syncPivot(ctx context.Context, entity *T, relation string, id
 	// 3. Get Current IDs
 	var sb strings.Builder
 	sb.WriteString("SELECT ")
-	sb.WriteString(relatedKey)
+	sb.WriteString(sqlColumn(relatedKey))
 	sb.WriteString(" FROM ")
 	sb.WriteString(pivotTable)
 	sb.WriteString(" WHERE ")
-	sb.WriteString(foreignKey)
+	sb.WriteString(sqlColumn(foreignKey))
 	sb.WriteString(" = ?")
 	query := sb.String()
 	// Read current pivot state from the primary: the subsequent attach/detach
 	// diff must not be computed against a lagging replica.
-	rows, err := m.queryerForWrite().QueryContext(ctx, rebind(query), parentID)
+	rows, err := m.queryerForWrite().QueryContext(ctx, m.effectiveDialect().rebind(query), parentID)
 	if err != nil {
 		return err
 	}

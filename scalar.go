@@ -131,7 +131,7 @@ func (q *ScalarQuery[T]) addWhere(typ string, query any, args ...any) *ScalarQue
 				q.buildErr = fmt.Errorf("zorm: ScalarQuery.Where: invalid column %q: %w", k, err)
 				return q
 			}
-			q.wheres = append(q.wheres, typ+" "+k+" = ?")
+			q.wheres = append(q.wheres, typ+" "+sqlColumn(k)+" = ?")
 			q.args = append(q.args, conditionMap[k])
 		}
 		return q
@@ -199,7 +199,7 @@ func (q *ScalarQuery[T]) addWhere(typ string, query any, args ...any) *ScalarQue
 			return q
 		}
 		sb := GetStringBuilder()
-		sb.WriteString(queryStr)
+		sb.WriteString(sqlColumn(queryStr))
 		sb.WriteByte(' ')
 		sb.WriteString(operator)
 		sb.WriteString(" ?")
@@ -254,7 +254,7 @@ func (q *ScalarQuery[T]) WhereNull(column string) *ScalarQuery[T] {
 		q.buildErr = fmt.Errorf("zorm: ScalarQuery.WhereNull: invalid column %q: %w", column, err)
 		return q
 	}
-	q.wheres = append(q.wheres, "AND "+column+" IS NULL")
+	q.wheres = append(q.wheres, "AND "+sqlColumn(column)+" IS NULL")
 	return q
 }
 
@@ -264,7 +264,7 @@ func (q *ScalarQuery[T]) WhereNotNull(column string) *ScalarQuery[T] {
 		q.buildErr = fmt.Errorf("zorm: ScalarQuery.WhereNotNull: invalid column %q: %w", column, err)
 		return q
 	}
-	q.wheres = append(q.wheres, "AND "+column+" IS NOT NULL")
+	q.wheres = append(q.wheres, "AND "+sqlColumn(column)+" IS NOT NULL")
 	return q
 }
 
@@ -316,7 +316,7 @@ func (q *ScalarQuery[T]) GroupBy(columns ...string) *ScalarQuery[T] {
 			q.buildErr = fmt.Errorf("zorm: ScalarQuery.GroupBy: invalid column %q: %w", col, err)
 			return q
 		}
-		q.groupBys = append(q.groupBys, col)
+		q.groupBys = append(q.groupBys, sqlColumn(col))
 	}
 	return q
 }
@@ -369,7 +369,7 @@ func (q *ScalarQuery[T]) Get(ctx context.Context) ([]T, error) {
 	query := q.buildQuery()
 	args := q.queryArgs()
 
-	rows, err := handle.QueryContext(ctx, rebind(query), args...)
+	rows, err := handle.QueryContext(ctx, q.effectiveDialect().rebind(query), args...)
 	if err != nil {
 		return nil, WrapQueryError("SELECT", query, args, err)
 	}
@@ -451,7 +451,7 @@ func (q *ScalarQuery[T]) Count(ctx context.Context) (int64, error) {
 	args := clone.queryArgs()
 
 	var count int64
-	err = handle.QueryRowContext(ctx, rebind(query), args...).Scan(&count)
+	err = handle.QueryRowContext(ctx, q.effectiveDialect().rebind(query), args...).Scan(&count)
 	if err != nil {
 		return 0, WrapQueryError("COUNT", query, args, err)
 	}
@@ -469,7 +469,7 @@ func (q *ScalarQuery[T]) buildQuery() string {
 	}
 
 	if q.column != "" {
-		sb.WriteString(q.column)
+		sb.WriteString(sqlProjection(q.column))
 	} else {
 		sb.WriteByte('*')
 	}
@@ -488,7 +488,7 @@ func (q *ScalarQuery[T]) buildQuery() string {
 
 	if len(q.orderBys) > 0 {
 		sb.WriteString(" ORDER BY ")
-		sb.WriteString(strings.Join(q.orderBys, ", "))
+		sb.WriteString(sqlOrderBy(q.orderBys))
 	}
 
 	if q.limit > 0 {
@@ -581,7 +581,7 @@ func (q *ScalarQuery[T]) queryer() queryExecutor {
 // Print returns the SQL query and arguments that would be executed without running it.
 // This is useful for debugging and logging the generated SQL.
 func (q *ScalarQuery[T]) Print() (string, []any) {
-	return rebind(q.buildQuery()), q.queryArgs()
+	return q.effectiveDialect().rebind(q.buildQuery()), q.queryArgs()
 }
 
 // queryArgs assembles SELECT arguments in SQL order: WHERE, then HAVING.

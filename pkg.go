@@ -220,6 +220,7 @@ func buildNotInClause(col string, args []any, dialect Dialect) (string, []any, e
 }
 
 func buildInClauseWithOperator(col string, args []any, dialect Dialect, negate bool) (string, []any, error) {
+	col = sqlColumn(col)
 	if len(args) == 0 {
 		if negate {
 			return "1=1", nil, nil

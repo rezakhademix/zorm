@@ -157,3 +157,57 @@ func TestStmtCache_TxStatementNotReusedAfterCommit(t *testing.T) {
 		t.Errorf("expected the committed row, got %+v", rows)
 	}
 }
+
+func TestStmtCache_ReinsertSameStatement(t *testing.T) {
+	for _, op := range []string{"Put", "PutAndGet"} {
+		for _, state := range []string{"idle", "borrowed"} {
+			t.Run(op+"/"+state, func(t *testing.T) {
+				db := newSCDB(t, "ok")
+				defer db.Close()
+				cache := NewStmtCache(2)
+				defer cache.Close()
+				stmt, err := db.Prepare("SELECT name FROM sc_users")
+				if err != nil {
+					t.Fatal(err)
+				}
+				cache.Put("key", stmt)
+				var firstRelease func()
+				if state == "borrowed" {
+					_, firstRelease = cache.Get("key")
+				}
+				cache.Put("older", nil)
+				var got *sql.Stmt
+				var release func()
+				if op == "Put" {
+					cache.Put("key", stmt)
+					got, release = cache.Get("key")
+				} else {
+					got, release = cache.PutAndGet("key", stmt)
+				}
+				if got != stmt || release == nil {
+					t.Fatal("lost cached statement")
+				}
+				if firstRelease != nil {
+					firstRelease()
+				}
+				cache.Put("new", nil)
+				if _, r := cache.Get("older"); r != nil {
+					r()
+					t.Error("wrong LRU eviction")
+				}
+				var name string
+				if err := got.QueryRow().Scan(&name); err != nil || name != "ok" {
+					t.Errorf("after reinsertion: %q, %v", name, err)
+				}
+				cache.Clear()
+				if err := got.QueryRow().Scan(&name); err != nil {
+					t.Errorf("closed before final release: %v", err)
+				}
+				release()
+				if err := got.QueryRow().Scan(&name); err == nil {
+					t.Error("still open after final release")
+				}
+			})
+		}
+	}
+}

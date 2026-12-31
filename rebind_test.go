@@ -18,7 +18,7 @@ func TestRebind_QuotedIdentifiers(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := rebind(tt.input); got != tt.expected {
+			if got := DialectPostgres.rebind(tt.input); got != tt.expected {
 				t.Errorf("rebind() = %q, want %q", got, tt.expected)
 			}
 		})
@@ -60,7 +60,7 @@ func TestRebind(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := rebind(tt.input)
+			got := DialectPostgres.rebind(tt.input)
 			if got != tt.expected {
 				t.Errorf("rebind() = %q, want %q", got, tt.expected)
 			}
@@ -72,7 +72,7 @@ func BenchmarkRebind(b *testing.B) {
 	query := "SELECT * FROM users WHERE name = ? AND age > ? AND status = ? AND created_at < ?"
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = rebind(query)
+		_ = DialectPostgres.rebind(query)
 	}
 }
 
@@ -81,7 +81,7 @@ func BenchmarkRebind(b *testing.B) {
 func TestRebind_EscapedSingleQuotes(t *testing.T) {
 	input := "SELECT * FROM t WHERE label = 'It''s ?' AND id = ?"
 	want := "SELECT * FROM t WHERE label = 'It''s ?' AND id = $1"
-	if got := rebind(input); got != want {
+	if got := DialectPostgres.rebind(input); got != want {
 		t.Errorf("rebind regressed on escaped-quote input\n got:  %s\n want: %s", got, want)
 	}
 }
@@ -106,7 +106,7 @@ func TestRebind_PostgresEscapeStrings(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := rebind(tc.input); got != tc.want {
+			if got := DialectPostgres.rebind(tc.input); got != tc.want {
 				t.Errorf("rebind() = %q, want %q", got, tc.want)
 			}
 		})
@@ -135,7 +135,7 @@ func TestRebind_PreservesDollarQuotedStrings(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := rebind(tc.input); got != tc.want {
+			if got := DialectPostgres.rebind(tc.input); got != tc.want {
 				t.Errorf("\n got:  %s\n want: %s", got, tc.want)
 			}
 		})
@@ -170,7 +170,7 @@ func TestRebind_PreservesJSONOperators(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := rebind(tc.input); got != tc.want {
+			if got := DialectPostgres.rebind(tc.input); got != tc.want {
 				t.Errorf("\n got:  %s\n want: %s", got, tc.want)
 			}
 		})
@@ -203,7 +203,7 @@ func TestRebind_PreservesComments(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := rebind(tc.input); got != tc.want {
+			if got := DialectPostgres.rebind(tc.input); got != tc.want {
 				t.Errorf("\n got:  %s\n want: %s", got, tc.want)
 			}
 		})

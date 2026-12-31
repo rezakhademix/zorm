@@ -20,6 +20,14 @@ func TestHavingShorthand_ModelScalarParity(t *testing.T) {
 			args             []any
 			want             []string
 		}{
+			{"identifier-in", "origin", []any{"A"}, []string{"A"}},
+			{"identifier-is", "having_shorthand_rows.axis", []any{"B"}, []string{"B"}},
+			{"identifier-like", "dislike", []any{"C"}, []string{"C"}},
+			{"word-like", "name LiKe", []any{"A%"}, []string{"A"}},
+			{"word-in-list", "name IN", []any{"B", "C"}, []string{"B", "C"}},
+			{"word-in", "name IN", []any{"B"}, []string{"B"}},
+			{"word-is", "name IS", []any{"A"}, []string{"A"}},
+			{"word-is-not", "name IS NOT", []any{"A"}, []string{"B", "C"}},
 			{"count-equals", "COUNT(*)", []any{2}, []string{"A"}},
 			{"sum-equals", "SUM(value)", []any{10}, []string{"B"}},
 			{"whitespace", "  count(*) \n", []any{2}, []string{"A"}},
@@ -39,7 +47,8 @@ func TestHavingShorthand_ModelScalarParity(t *testing.T) {
 				}
 				defer db.Close()
 				db.SetMaxOpenConns(1)
-				if _, err := db.Exec(`CREATE TABLE having_shorthand_rows(id INTEGER PRIMARY KEY,name TEXT,value INTEGER);
+				if _, err := db.Exec(`CREATE TABLE having_shorthand_rows(id INTEGER PRIMARY KEY,name TEXT,value INTEGER,
+					origin AS (name), axis AS (name), dislike AS (name));
 					INSERT INTO having_shorthand_rows VALUES(1,'A',3),(2,'A',4),(3,'B',10),(4,'C',NULL)`); err != nil {
 					t.Fatal(err)
 				}
