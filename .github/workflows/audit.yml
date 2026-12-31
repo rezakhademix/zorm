@@ -67,14 +67,24 @@ jobs:
           done
 
   tests:
-    name: Tests (${{ matrix.module }}, Go ${{ matrix.go }})
+    name: ${{ matrix.mode == 'coverage' && 'Coverage' || 'Tests' }} (${{ matrix.module }}, Go ${{ matrix.go }})
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      # Soft limit per Go process, leaving room for the linker and runner.
+      GOMEMLIMIT: 8GiB
     strategy:
       fail-fast: false
       matrix:
         module: [".", benchmarks]
         go: ["1.25.x", stable]
+        mode: [race]
+        # Keep the large generic test package from compiling with both
+        # race and coverage instrumentation in the same process.
+        include:
+          - module: "."
+            go: stable
+            mode: coverage
     defaults:
       run:
         working-directory: ${{ matrix.module }}
@@ -94,13 +104,17 @@ jobs:
           go mod verify
       - name: Build
         run: go build ./...
-      - name: Test with race detection and coverage
-        run: go test -race -count=1 -timeout=5m -covermode=atomic -coverprofile=coverage.out ./...
+      - name: Test with race detection
+        if: matrix.mode == 'race'
+        run: go test -race -count=1 -timeout=5m ./...
+      - name: Test with coverage
+        if: matrix.mode == 'coverage'
+        run: go test -count=1 -timeout=5m -covermode=atomic -coverprofile=coverage.out ./...
       - name: Smoke-test benchmarks
         if: matrix.module == 'benchmarks' && matrix.go == 'stable'
         run: go test -run='^$' -bench=. -benchtime=1x -timeout=5m ./...
       - name: Save coverage
-        if: matrix.module == '.' && matrix.go == 'stable'
+        if: matrix.mode == 'coverage'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage
@@ -108,7 +122,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Upload coverage to Codecov
-        if: matrix.module == '.' && matrix.go == 'stable' && github.event_name == 'push'
+        if: matrix.mode == 'coverage' && github.event_name == 'push'
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
