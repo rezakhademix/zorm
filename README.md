@@ -551,7 +551,8 @@ err = zorm.New[Order]().
 
 **UpdateManyByKey Features:**
 - Uses efficient CASE WHEN syntax (single query for all updates)
-- Supports any map key/value types (string, int, float64, bool, etc.)
+- Supports database-compatible map keys and values, including strings, integers, floats, and booleans.
+- Rejects NaN keys and duplicate normalized lookup keys (for example, `int(1)` and `int64(1)`) with `ErrInvalidModel` before writing any batch. Use keys unique under the database column's comparison rules as well.
 - Automatically chunks large maps (500+ entries) with transaction safety
 - Chunked updates reject changing the lookup column with `ErrInvalidModel` before writing; use a stable lookup key for maps larger than 500 entries.
 - Combines with existing WHERE conditions
@@ -1746,6 +1747,11 @@ Explicit nil assignments clear nullable pointers, slices, maps, and interfaces;
 custom scanners receive `Scan(nil)`. Omitted fields and non-nullable scalar
 fields assigned nil keep their existing values.
 
+Search attributes and values can use the base table qualifier, such as
+`users.email`. Use a single spelling per column in each map. On an existing
+row, `UpdateOrCreate` checks the search attributes again in the UPDATE and
+returns `ErrRecordNotFound` if the row no longer matches.
+
 Use search attributes backed by a database unique constraint. `values` are
 defaults only for `FirstOrCreate`; an existing row is returned unchanged.
 `UpdateOrCreate` applies only the columns in `values` (plus the automatic
@@ -1983,6 +1989,11 @@ func (u *User) AfterCreateTx(ctx context.Context, tx *zorm.Tx) error {
 ```
 
 #### Auto-opened transactions
+
+A standalone `Create` wraps its INSERT and returned primary-key scan in a
+transaction. This adds a begin and commit to the write. A scan failure rolls
+back the insert. Plain `BeforeCreate` and `AfterCreate` hooks run outside that
+transaction. If you supply a transaction, propagate the error to roll it back.
 
 If a model implements **any** `*Tx` variant relevant to the operation, and the call is made outside an existing transaction, ZORM **auto-opens one** for that call:
 
@@ -2328,8 +2339,10 @@ users, err := zorm.New[User]().
 users, err = zorm.New[User]().WhereHas("Posts", nil).Get(ctx)
 ```
 
-The callback contributes WHERE predicates to an EXISTS subquery. HasOne,
-HasMany, BelongsTo and BelongsToMany honor their local, owner and pivot keys;
+Apply filters to the supplied model. Callbacks that return values fail with
+`ErrInvalidRelation`. The callback's WHERE predicates constrain the EXISTS
+subquery. HasOne, HasMany, BelongsTo and BelongsToMany honor their local,
+owner and pivot keys.
 MorphOne and MorphMany also constrain the morph type. Unknown or invalid
 relations fail with a build error. Callback and builder constraints containing
 Raw SQL, JOIN, CTE, GROUP BY, HAVING, or a positive OFFSET return

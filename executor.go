@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"maps"
+	"math"
 	"reflect"
 	"sort"
 	"strconv"
@@ -202,10 +203,10 @@ func (m *Model[T]) Get(ctx context.Context) ([]*T, error) {
 }
 
 func (m *Model[T]) get(ctx context.Context, beforeFind func([]*T) error) ([]*T, error) {
-	return m.getWithRowLimit(ctx, beforeFind, 0)
+	return m.getWithRowLimit(ctx, beforeFind, 0, nil)
 }
 
-func (m *Model[T]) getWithRowLimit(ctx context.Context, beforeFind func([]*T) error, rowLimit int) ([]*T, error) {
+func (m *Model[T]) getWithRowLimit(ctx context.Context, beforeFind func([]*T) error, rowLimit int, cursor []any) ([]*T, error) {
 	if err := m.GetBuildErr(); err != nil {
 		return nil, err
 	}
@@ -242,7 +243,7 @@ func (m *Model[T]) getWithRowLimit(ctx context.Context, beforeFind func([]*T) er
 	}
 	defer rows.Close()
 
-	results, err := m.scanRowsWithLimit(rows, rowLimit)
+	results, err := m.scanRowsWithLimit(rows, rowLimit, cursor)
 	if err != nil {
 		return nil, WrapQueryError("SCAN", query, args, err)
 	}
@@ -279,7 +280,7 @@ func (m *Model[T]) first(ctx context.Context, beforeFind func([]*T) error) (*T, 
 	q := m.Clone()
 	q.limit = 1
 	// Raw queries bypass SQL LIMIT generation, so also stop scanning after one.
-	results, err := q.getWithRowLimit(ctx, beforeFind, 1)
+	results, err := q.getWithRowLimit(ctx, beforeFind, 1, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -424,7 +425,8 @@ func (m *Model[T]) Count(ctx context.Context) (int64, error) {
 			sb.WriteString("DISTINCT ")
 		}
 
-		if q.distinct && len(q.columns) > 0 {
+		// DISTINCT ON may reference an alias that shadows a table column.
+		if len(q.columns) > 0 {
 			sb.WriteString(sqlColumns(q.columns, sqlProjection))
 		} else if q.distinct {
 			if len(q.joins) > 0 {
@@ -1113,10 +1115,10 @@ func initialResultCapacity(limit int) int {
 // Automatically tracks original values for dirty checking.
 // If a tracking scope is configured, entities are registered with the scope.
 func (m *Model[T]) scanRows(rows *sql.Rows) ([]*T, error) {
-	return m.scanRowsWithLimit(rows, 0)
+	return m.scanRowsWithLimit(rows, 0, nil)
 }
 
-func (m *Model[T]) scanRowsWithLimit(rows *sql.Rows, rowLimit int) ([]*T, error) {
+func (m *Model[T]) scanRowsWithLimit(rows *sql.Rows, rowLimit int, cursor []any) ([]*T, error) {
 	columns, err := rows.Columns()
 	if err != nil {
 		return nil, err
@@ -1125,9 +1127,13 @@ func (m *Model[T]) scanRowsWithLimit(rows *sql.Rows, rowLimit int) ([]*T, error)
 	results := make([]*T, 0, initialResultCapacity(m.limit))
 
 	// Prepare mapping and destination slice once
-	fields := m.mapColumns(columns)
+	// SQLite Chunk adds the original sort values after the model projection.
+	fields := m.mapColumns(columns[:len(columns)-len(cursor)])
 	byteFields := rawBytesFields(fields)
 	dest := make([]any, len(columns))
+	for i := range cursor {
+		dest[len(fields)+i] = &cursor[i]
+	}
 
 	for rows.Next() {
 		// Create new instance of T
@@ -1265,9 +1271,9 @@ func (c *Cursor[T]) Close() error {
 	return c.rows.Close()
 }
 
-// findByAttributes runs the lookup half of FirstOrCreate / UpdateOrCreate.
-// Returns (nil, nil) when no row matches.
-func (m *Model[T]) findByAttributes(ctx context.Context, attributes map[string]any, beforeFind func([]*T) error) (*T, error) {
+// attributeQuery keeps the same predicates for a retry and for the final
+// UPDATE. A row can stop matching between the SELECT and the write.
+func (m *Model[T]) attributeQuery(attributes map[string]any) (*Model[T], error) {
 	// This lookup decides a write and must not use a lagging replica. The same
 	// rule applies when recovering from a concurrent duplicate-key insert.
 	q := m.lookupQuery().UsePrimary()
@@ -1284,8 +1290,14 @@ func (m *Model[T]) findByAttributes(ctx context.Context, attributes map[string]a
 		}
 	}
 
+	return q, q.GetBuildErr()
+}
+
+// findByAttributes returns (nil, nil) only for an empty result.
+func (m *Model[T]) findByAttributes(ctx context.Context, beforeFind func([]*T) error) (*T, error) {
+	q := m.Clone()
 	q.limit = 1
-	results, err := q.getWithRowLimit(ctx, beforeFind, 1)
+	results, err := q.getWithRowLimit(ctx, beforeFind, 1, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1346,6 +1358,46 @@ func (m *Model[T]) createForLookup(ctx context.Context, entity *T) (retry bool, 
 	return false, err
 }
 
+// assignmentColumns translates base-table qualifiers only for struct assignment.
+// Keep qualifiers in the lookup SQL and never rewrite the caller's maps.
+func (m *Model[T]) assignmentColumns(data map[string]any) (map[string]any, error) {
+	var normalized map[string]any
+	for key, value := range data {
+		i := strings.LastIndexByte(key, '.')
+		if i < 0 {
+			continue
+		}
+		column := key[i+1:]
+		if key[:i] != tableReference(m.TableName()) || m.modelInfo.Columns[column] == nil {
+			return nil, fmt.Errorf("zorm: %w: cannot assign %q on %s", ErrInvalidModel, key, m.TableName())
+		}
+		if normalized == nil {
+			normalized = maps.Clone(data)
+		}
+		if _, exists := normalized[column]; exists {
+			return nil, fmt.Errorf("zorm: %w: duplicate assignment for %q", ErrInvalidModel, column)
+		}
+		delete(normalized, key)
+		normalized[column] = value
+	}
+	if normalized != nil {
+		return normalized, nil
+	}
+	return data, nil
+}
+
+func (m *Model[T]) newLookupEntity(attributes, values map[string]any) (*T, error) {
+	attributes, err := m.assignmentColumns(attributes)
+	if err != nil {
+		return nil, err
+	}
+	data := make(map[string]any, len(attributes)+len(values))
+	maps.Copy(data, attributes)
+	maps.Copy(data, values)
+	entity := new(T)
+	return entity, fillStruct(entity, data)
+}
+
 // FirstOrCreate finds the first record matching attributes or creates it with attributes+values.
 // If found, returns the existing record. If not found, creates a new record with merged attributes+values.
 //
@@ -1356,15 +1408,15 @@ func (m *Model[T]) createForLookup(ctx context.Context, entity *T) (retry bool, 
 // other unique constraint, not the one the attributes select for — the
 // duplicate-key error is returned unchanged.
 func (m *Model[T]) FirstOrCreate(ctx context.Context, attributes map[string]any, values map[string]any) (*T, error) {
-	// Validate inputs
-	if attributes == nil {
-		attributes = make(map[string]any)
+	values, err := m.assignmentColumns(values)
+	if err != nil {
+		return nil, err
 	}
-	if values == nil {
-		values = make(map[string]any)
+	lookup, err := m.attributeQuery(attributes)
+	if err != nil {
+		return nil, err
 	}
-
-	result, err := m.findByAttributes(ctx, attributes, nil)
+	result, err := lookup.findByAttributes(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1372,14 +1424,8 @@ func (m *Model[T]) FirstOrCreate(ctx context.Context, attributes map[string]any,
 		return result, nil
 	}
 
-	// Not found, create
-	// Merge attributes and values
-	data := make(map[string]any)
-	maps.Copy(data, attributes)
-	maps.Copy(data, values)
-
-	entity := new(T)
-	if err := fillStruct(entity, data); err != nil {
+	entity, err := m.newLookupEntity(attributes, values)
+	if err != nil {
 		return nil, err
 	}
 
@@ -1388,7 +1434,7 @@ func (m *Model[T]) FirstOrCreate(ctx context.Context, attributes map[string]any,
 			return nil, err
 		}
 		// Lost the race: someone inserted a matching row after our lookup.
-		raced, findErr := m.findByAttributes(ctx, attributes, nil)
+		raced, findErr := lookup.findByAttributes(ctx, nil)
 		if findErr != nil {
 			return nil, findErr
 		}
@@ -1411,17 +1457,15 @@ func (m *Model[T]) FirstOrCreate(ctx context.Context, attributes map[string]any,
 // updates the row that caller committed; a duplicate-key conflict the
 // attributes do not select for is returned unchanged.
 func (m *Model[T]) UpdateOrCreate(ctx context.Context, attributes map[string]any, values map[string]any) (*T, error) {
-	// Validate inputs
-	if attributes == nil {
-		attributes = make(map[string]any)
+	values, err := m.assignmentColumns(values)
+	if err != nil {
+		return nil, err
 	}
-	if values == nil {
-		values = make(map[string]any)
+	lookup, err := m.attributeQuery(attributes)
+	if err != nil {
+		return nil, err
 	}
-
-	lookup := m
 	if len(m.columns) > 0 {
-		lookup = m.Clone()
 		lookup.columns = append(lookup.columns, tableReference(m.TableName())+"."+m.modelInfo.PrimaryKey)
 	}
 	var key reflect.Value
@@ -1437,21 +1481,16 @@ func (m *Model[T]) UpdateOrCreate(ctx context.Context, attributes map[string]any
 		}
 		return nil
 	}
-	result, err := lookup.findByAttributes(ctx, attributes, captureKey)
+	result, err := lookup.findByAttributes(ctx, captureKey)
 	if err != nil {
 		return nil, err
 	}
 	if result != nil {
-		return m.applyUpdateValues(ctx, result, values, key)
+		return lookup.applyUpdateValues(ctx, result, values, key)
 	}
 
-	// Not found, create
-	data := make(map[string]any)
-	maps.Copy(data, attributes)
-	maps.Copy(data, values)
-
-	entity := new(T)
-	if err := fillStruct(entity, data); err != nil {
+	entity, err := m.newLookupEntity(attributes, values)
+	if err != nil {
 		return nil, err
 	}
 
@@ -1460,14 +1499,14 @@ func (m *Model[T]) UpdateOrCreate(ctx context.Context, attributes map[string]any
 			return nil, err
 		}
 		// Lost the race: update the row the winner inserted instead.
-		raced, findErr := lookup.findByAttributes(ctx, attributes, captureKey)
+		raced, findErr := lookup.findByAttributes(ctx, captureKey)
 		if findErr != nil {
 			return nil, findErr
 		}
 		if raced == nil {
 			return nil, err
 		}
-		return m.applyUpdateValues(ctx, raced, values, key)
+		return lookup.applyUpdateValues(ctx, raced, values, key)
 	}
 	return entity, nil
 }
@@ -1846,27 +1885,47 @@ func (m *Model[T]) create(ctx context.Context, entity *T, insertFailed *bool) er
 	fVal := val.FieldByIndex(pkField.Index)
 	// Parsed fields are exported, and the caller supplies an addressable *T.
 
-	var err error
-	// Use prepared statement if caching is enabled
+	bound := m.effectiveDialect().rebind(query)
+	var stmt *sql.Stmt
 	if m.stmtCache != nil {
-		var stmt *sql.Stmt
 		var release func()
-		stmt, release, err = m.prepareStmtForWrite(ctx, m.effectiveDialect().rebind(query))
+		var err error
+		stmt, release, err = m.prepareStmtForWrite(ctx, bound)
 		if err != nil {
 			return WrapQueryError("PREPARE", query, values, err)
 		}
 		defer release()
-
-		err = stmt.QueryRowContext(ctx, values...).Scan(fVal.Addr().Interface())
-	} else {
-		err = m.queryerForWrite().QueryRowContext(ctx, m.effectiveDialect().rebind(query), values...).Scan(fVal.Addr().Interface())
 	}
 
-	if err != nil {
-		if insertFailed != nil {
-			*insertFailed = true
+	// A RETURNING conversion can fail after the database executed the
+	// INSERT. Commit only after Scan succeeds, keeping plain hooks outside.
+	insert := func(tx *sql.Tx) error {
+		var row *sql.Row
+		if stmt == nil {
+			row = tx.QueryRowContext(ctx, bound, values...)
+		} else {
+			prepared := stmt
+			if m.tx == nil {
+				prepared = tx.StmtContext(ctx, stmt)
+			}
+			row = prepared.QueryRowContext(ctx, values...)
 		}
-		return WrapQueryError("INSERT", query, values, err)
+		if err := row.Scan(fVal.Addr().Interface()); err != nil {
+			if insertFailed != nil {
+				*insertFailed = true
+			}
+			return WrapQueryError("INSERT", query, values, err)
+		}
+		return nil
+	}
+	if m.tx != nil {
+		if err := insert(m.tx); err != nil {
+			return err
+		}
+	} else if err := transaction(ctx, m.writeDB(), func(tx *Tx) error {
+		return insert(tx.Tx)
+	}); err != nil {
+		return err
 	}
 
 	// Track the newly created entity so it can be used with dirty tracking
@@ -2122,7 +2181,8 @@ func (m *Model[T]) UpdateColumns(ctx context.Context, entity *T, columns ...stri
 			fieldVal := val.FieldByIndex(fieldInfo.Index)
 			if fieldVal.CanSet() {
 				_ = setFieldValue(fieldVal, time.Now())
-				columns = append(columns, "updated_at")
+				// The variadic slice may share spare capacity with the caller.
+				columns = append(columns[:len(columns):len(columns)], "updated_at")
 			}
 		}
 	}
@@ -3083,8 +3143,10 @@ func (m *Model[T]) execUpdateMany(ctx context.Context, values map[string]any, fo
 
 	// A zero created_at would erase the stored creation timestamp: see the
 	// same guard in Update.
-	if v, ok := values[createdAtColumn]; ok && isZeroCreatedAt(v) {
-		delete(values, createdAtColumn)
+	for column, value := range values {
+		if strings.EqualFold(column, createdAtColumn) && isZeroCreatedAt(value) {
+			delete(values, column)
+		}
 	}
 
 	// Auto-update updated_at if it exists and not provided
@@ -3205,10 +3267,13 @@ func (m *Model[T]) UpdateManyByKey(ctx context.Context, lookupColumn, targetColu
 
 	// Get map keys
 	keys := mapVal.MapKeys()
+	if err := validateUpdateKeys(keys); err != nil {
+		return err
+	}
 
 	// Drop entries that would zero created_at: see the same guard in Update.
 	// Filtering here covers both the batched and the chunked path below.
-	if targetColumn == createdAtColumn {
+	if strings.EqualFold(targetColumn, createdAtColumn) {
 		kept := keys[:0]
 		for _, key := range keys {
 			if !isZeroCreatedAt(mapVal.MapIndex(key).Interface()) {
@@ -3231,6 +3296,35 @@ func (m *Model[T]) UpdateManyByKey(ctx context.Context, lookupColumn, targetColu
 		return fmt.Errorf("zorm: %w: chunked UpdateManyByKey cannot change its lookup column; use a stable lookup key", ErrInvalidModel)
 	}
 	return m.updateManyByKeyChunked(ctx, lookupColumn, targetColumn, mapVal, keys, maxEntriesPerBatch)
+}
+
+// Distinct Go keys can produce the same SQL parameter. Reject collisions
+// across all batches before map iteration order can decide which value wins.
+func validateUpdateKeys(keys []reflect.Value) error {
+	seen := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		// NaN (including in structs or arrays) cannot be retrieved by
+		// MapIndex, even using a key taken directly from MapKeys.
+		if !key.Equal(key) {
+			return fmt.Errorf("zorm: %w: UpdateManyByKey cannot use NaN keys", ErrInvalidModel)
+		}
+		value, err := driver.DefaultParameterConverter.ConvertValue(key.Interface())
+		if err != nil {
+			return fmt.Errorf("zorm: UpdateManyByKey lookup key: %w", err)
+		}
+		if f, ok := value.(float64); ok && math.IsNaN(f) {
+			return fmt.Errorf("zorm: %w: UpdateManyByKey cannot use NaN keys", ErrInvalidModel)
+		}
+		if instant, ok := value.(time.Time); ok {
+			value = instant.UTC()
+		}
+		id := anyToKeyString(value)
+		if _, exists := seen[id]; exists {
+			return fmt.Errorf("zorm: %w: UpdateManyByKey has duplicate lookup keys", ErrInvalidModel)
+		}
+		seen[id] = struct{}{}
+	}
+	return nil
 }
 
 // updateManyByKeyBatch performs a single batch update for UpdateManyByKey.
