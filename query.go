@@ -505,7 +505,24 @@ func (m *Model[T]) Chunk(ctx context.Context, size int, callback func([]*T) erro
 		}
 	}
 	var cursor []any
+	var rawCursor []any
+	if m.effectiveDialect() == DialectSQLite {
+		// SQLite's driver converts declared DATETIME columns to time.Time.
+		// Unary + preserves the stored value without the declared type, so
+		// the next comparison uses the exact text or number SQLite sorted.
+		if len(base.columns) == 0 {
+			base.columns = []string{"*"}
+		}
+		for _, column := range columns {
+			base.columns = append(base.columns, "+"+sqlColumn(column))
+		}
+		rawCursor = make([]any, len(columns))
+	}
 	captureCursor := func(results []*T) error {
+		if rawCursor != nil {
+			cursor = rawCursor
+			return nil
+		}
 		last := reflect.ValueOf(results[len(results)-1]).Elem()
 		cursor = make([]any, len(fields))
 		for i, field := range fields {
@@ -566,7 +583,7 @@ func (m *Model[T]) Chunk(ctx context.Context, size int, callback func([]*T) erro
 				}
 			})
 		}
-		results, err := q.get(ctx, captureCursor)
+		results, err := q.getWithRowLimit(ctx, captureCursor, 0, rawCursor)
 		if err != nil {
 			return err
 		}
@@ -1184,8 +1201,9 @@ func (m *Model[T]) applyWhereHas(retVals []reflect.Value, subQuery any, relation
 						table.Call([]reflect.Value{reflect.ValueOf(relatedReference)})
 					}
 				}
-				if fnVal.IsNil() || fnVal.Type().NumIn() != 1 || !reflect.TypeOf(relatedModel).AssignableTo(fnVal.Type().In(0)) {
-					m.buildErr = fmt.Errorf("zorm: %w: invalid WhereHas callback", ErrInvalidRelation)
+				if fnVal.IsNil() || fnVal.Type().NumIn() != 1 || fnVal.Type().NumOut() != 0 ||
+					!reflect.TypeOf(relatedModel).AssignableTo(fnVal.Type().In(0)) {
+					m.buildErr = fmt.Errorf("zorm: %w: WhereHas callback must accept the related model and return no values", ErrInvalidRelation)
 					return m
 				}
 				fnVal.Call([]reflect.Value{reflect.ValueOf(relatedModel)})
